@@ -4,7 +4,12 @@ on:
   push:
     tags:
       - "v*.*.*"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      docker:
+        description: "Construire et publier aussi l'image Docker"
+        type: boolean
+        default: true
 
 # Required for softprops/action-gh-release to create/update a GitHub Release
 # with the default GITHUB_TOKEN. Without this, the publish job fails with
@@ -118,36 +123,85 @@ jobs:
 
   # --------------------------------------------------------------- Docker
   # Image multi-architecture (amd64 + arm64) : `docker pull` choisit seul.
+  # Chaque architecture est compilee NATIVEMENT sur son runner (avant : arm64 emulee par QEMU, ~45 min),
+  # en parallele, avec cache des couches ; un dernier job assemble le manifeste.
+  # Cette partie ne bloque PAS la publication de la release : les binaires sont publies des qu'ils sont prets,
+  # l'image Docker arrive ensuite. Lancement manuel : case « docker » pour la construire ou non.
   docker:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || inputs.docker
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            suffix: amd64
+          - platform: linux/arm64
+            runner: ubuntu-22.04-arm
+            suffix: arm64
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v6
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        run: echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"   # pas d'artefact de trace .dockerbuild
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/mcmanager:${{ steps.meta.outputs.tag }}
-            ghcr.io/${{ github.repository_owner }}/mcmanager:latest
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/mcmanager,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.suffix }}
+          cache-to: type=gha,scope=docker-${{ matrix.suffix }},mode=max
+      - run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.suffix }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    needs: docker
+    if: github.event_name == 'push' || inputs.docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/mcmanager"
+          TAG="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" \
+            $(printf "$IMAGE@sha256:%s " *)
 
   # -------------------------------------------------------------- Publish
   publish:
-    needs: [linux, windows, macos, docker]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1946,6 +1946,7 @@ async function renderMarketplace() {
     const setup = $("#mk-setup");
     const needKey = source === "curseforge" && !sources.curseforge;
     $("#mk-results").innerHTML = needKey ? "" : `<div class="empty-state">${dcT("Start a search, or press Search for the most popular.", "Lancez une recherche, ou appuyez sur Rechercher pour voir les plus populaires.")}</div>`;
+    if (source === "curseforge" && sources.curseforge && isAdmin()) { paintKeyManager(setup); return; }
     if (!needKey) { setup.innerHTML = ""; return; }
     setup.innerHTML = `<div class="card">
       <h2>${dcT("Connect CurseForge", "Connecter CurseForge")}</h2>
@@ -1962,6 +1963,36 @@ async function renderMarketplace() {
         await api("/curseforge/config", { method: "PUT", body: JSON.stringify({ api_key: key }) });
         sources.curseforge = true;
         toast(dcT("CurseForge connected.", "CurseForge connecté."), "success");
+        paintSource();
+      } catch { /* toast */ }
+    });
+  }
+
+  // Clé déjà enregistrée : permet de la changer ou de la révoquer (supprime le fichier chiffré côté serveur).
+  async function paintKeyManager(setup) {
+    const cfg = await api("/curseforge/config", { quiet: true }).catch(() => ({ configured: true, from_env: false }));
+    setup.innerHTML = `<div class="card" style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+      <div><b>${dcT("CurseForge connected", "CurseForge connecté")}</b><div class="meta">${cfg.from_env ? dcT("The key comes from the CURSEFORGE_API_KEY environment variable: unset it on the server to revoke it here.", "La clé vient de la variable d'environnement CURSEFORGE_API_KEY : retirez-la sur le serveur pour la révoquer ici.") : dcT("The key is stored encrypted and never shown.", "La clé est stockée chiffrée et n'est jamais affichée.")}</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn-ghost" id="cf-change">${dcT("Change the key", "Changer la clé")}</button><button class="btn-red" id="cf-revoke">${dcT("Revoke the key", "Révoquer la clé")}</button></div>
+      <div id="cf-change-row" class="hidden" style="flex-basis:100%;display:none;gap:8px;flex-wrap:wrap"><input id="cf-newkey" type="password" autocomplete="off" placeholder="${dcT("New CurseForge API key", "Nouvelle clé API CurseForge")}" style="flex:1;min-width:240px"><button class="btn-green" id="cf-newsave">${t('common.save')}</button></div>
+    </div>`;
+    $("#cf-change").addEventListener("click", () => { const r = $("#cf-change-row"); r.classList.remove("hidden"); r.style.display = "flex"; $("#cf-newkey").focus(); });
+    $("#cf-newsave").addEventListener("click", async () => {
+      const key = $("#cf-newkey").value.trim();
+      if (!key) return;
+      try {
+        await api("/curseforge/config", { method: "PUT", body: JSON.stringify({ api_key: key }) });
+        toast(dcT("Key replaced.", "Clé remplacée."), "success");
+        paintSource();
+      } catch { /* toast */ }
+    });
+    $("#cf-revoke").addEventListener("click", async () => {
+      if (!confirm(dcT("Revoke the CurseForge key? CurseForge search stops working until a new key is added. (Also revoke it on console.curseforge.com if it leaked.)", "Révoquer la clé CurseForge ? La recherche CurseForge s'arrête jusqu'à l'ajout d'une nouvelle clé. (Révoquez-la aussi sur console.curseforge.com si elle a fuité.)"))) return;
+      try {
+        await api("/curseforge/config", { method: "PUT", body: JSON.stringify({ api_key: null }) });
+        const c = await api("/curseforge/config", { quiet: true }).catch(() => ({ configured: false }));
+        sources.curseforge = !!c.configured;
+        toast(dcT("Key revoked.", "Clé révoquée."), "success");
         paintSource();
       } catch { /* toast */ }
     });

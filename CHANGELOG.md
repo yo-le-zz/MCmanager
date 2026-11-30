@@ -3,6 +3,11 @@
 Toutes les versions notables de MCManager sont documentées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
+## [1.2.1] - 2026-11-30 (clé CurseForge révocable, image Docker bien plus rapide)
+- **CurseForge** : la Boutique permet maintenant de **changer** ou de **révoquer** la clé API enregistrée (administrateur). Une clé fournie par `CURSEFORGE_API_KEY` se retire côté serveur.
+- **Image Docker** : chaque architecture est compilée nativement (fini l'émulation QEMU d'arm64, ~45 min), en parallèle, avec cache des couches et des dépendances Rust ; un job assemble le manifeste multi-architecture.
+- **Publication** : la release GitHub n'attend plus l'image Docker (elle est publiée dès que Linux, Windows et macOS sont prêts). Lancement manuel : case « Construire et publier aussi l'image Docker » optionnelle.
+
 ## [1.2.0] - 2026-11-30 (Boutique CurseForge, NeoForge run.sh/run.bat, icône, MOTD, explorateur, config partagée)
 ### Nouveautés
 - **Boutique Modrinth + CurseForge** : choix de la source dans la Boutique (recherche, versions, installation). CurseForge demande une clé d'API gratuite (console.curseforge.com), enregistrée chiffrée côté serveur ou via `CURSEFORGE_API_KEY`.

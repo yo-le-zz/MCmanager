@@ -10,9 +10,18 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
-COPY src ./src
 COPY assets ./assets
-RUN cargo build --release --bin mcmanager-server
+# Couche des dependances : tant que Cargo.toml / Cargo.lock ne changent pas, elle vient du cache
+# (la compilation des ~dependances est la partie longue ; seul le code de MCManager est recompile ensuite).
+RUN mkdir -p src/bin \
+ && echo "" > src/lib.rs \
+ && echo "fn main() {}" > src/main.rs \
+ && echo "fn main() {}" > src/bin/server.rs \
+ && cargo build --release --bin mcmanager-server \
+ && rm -rf src
+COPY src ./src
+RUN touch src/lib.rs src/main.rs src/bin/server.rs \
+ && cargo build --release --bin mcmanager-server
 
 # ---- runtime ----
 # Java 21 (Minecraft 1.20.5+) comme JVM par defaut, Java 17 en plus pour les versions
