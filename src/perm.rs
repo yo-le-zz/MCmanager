@@ -76,12 +76,16 @@ pub fn classify(method: &Method, path: &str) -> Need {
             "" if *method == Method::DELETE => return Need::Admin,
             "" => Level::Manage,
             "status" | "history" | "ws" if read => Level::View,
-            "addons" | "managed-addons" | "backups" | "backups/progress" | "schematics" | "bedrock/packs" | "bedrock/worlds" | "bedrock/allowlist" if read => Level::View,
+            "addons" | "managed-addons" | "backups" | "backups/progress" | "schematics" | "bedrock/packs" | "bedrock/worlds" | "bedrock/allowlist" | "icon" if read => Level::View,
             "command" | "console/clear" | "debug/crash-diagnostic" => Level::Console,
             "start" | "stop" | "kill" => Level::Control,
             _ => Level::Manage,
         };
         return Need::Server(id, level);
+    }
+    // Configuration de l'interface : tout compte la lit, seul un administrateur la modifie (refus par défaut, PUT).
+    if p == "/api/ui-config" && *method == Method::GET {
+        return Need::Anyone;
     }
     let public_read = *method == Method::GET && (p == "/api/version" || p == "/api/presets" || p.starts_with("/api/bedrock/") || p.starts_with("/api/loaders/") || p.starts_with("/api/marketplace/"));
     if public_read {
@@ -118,13 +122,17 @@ mod tests {
         assert_eq!(c(Method::GET, &format!("{base}/history")), s(Level::View));
         assert_eq!(c(Method::GET, &format!("{base}/addons")), s(Level::View));
         assert_eq!(c(Method::GET, &format!("{base}/backups")), s(Level::View));
+        assert_eq!(c(Method::GET, &format!("{base}/icon")), s(Level::View), "l'icône s'affiche dans la liste des serveurs");
+        assert_eq!(c(Method::POST, &format!("{base}/icon")), s(Level::Manage));
+        assert_eq!(c(Method::DELETE, &format!("{base}/icon")), s(Level::Manage));
+        assert_eq!(c(Method::POST, &format!("{base}/icon/fetch")), s(Level::Manage));
         assert_eq!(c(Method::POST, &format!("{base}/command")), s(Level::Console));
         assert_eq!(c(Method::POST, &format!("{base}/console/clear")), s(Level::Console));
         assert_eq!(c(Method::POST, &format!("{base}/start")), s(Level::Control));
         assert_eq!(c(Method::POST, &format!("{base}/stop")), s(Level::Control));
         assert_eq!(c(Method::POST, &format!("{base}/kill")), s(Level::Control));
         // Tout ce qui touche aux fichiers ou à la configuration : manage (même en lecture : server.properties contient des secrets).
-        for p in ["files", "files/content", "files/export", "files/upload", "files/import", "backups/x", "backups/x/restore", "java/test", "open-folder", "schematics/a.schem", "addons/a.jar", "addons/a.jar/toggle", "managed-addons/sync", "marketplace/install", "presets/k/install"] {
+        for p in ["files", "files/content", "files/export", "files/upload", "files/import", "files/raw", "files/move", "files/rename", "files/copy", "files/mkdir", "backups/x", "backups/x/restore", "java/test", "open-folder", "schematics/a.schem", "addons/a.jar", "addons/a.jar/toggle", "managed-addons/sync", "marketplace/install", "presets/k/install"] {
             assert_eq!(c(Method::GET, &format!("{base}/{p}")), s(Level::Manage), "GET {p}");
             assert_eq!(c(Method::POST, &format!("{base}/{p}")), s(Level::Manage), "POST {p}");
         }
@@ -148,6 +156,11 @@ mod tests {
         for p in ["/api/version", "/api/presets", "/api/loaders/paper/versions", "/api/marketplace/search"] {
             assert_eq!(c(Method::GET, p), Need::Anyone, "{p}");
         }
+        assert_eq!(c(Method::GET, "/api/ui-config"), Need::Anyone);
+        assert_eq!(c(Method::PUT, "/api/ui-config"), Need::Admin, "seul un administrateur modifie la configuration partagée");
+        assert_eq!(c(Method::PUT, "/api/curseforge/config"), Need::Admin);
+        assert_eq!(c(Method::GET, "/api/curseforge/config"), Need::Admin);
+        assert_eq!(c(Method::GET, "/api/marketplace/sources"), Need::Anyone);
         // Les catalogues publics ne sont publics qu'en lecture.
         assert_eq!(c(Method::POST, "/api/marketplace/search"), Need::Admin);
         // Slash final et casse des méthodes sans importance.

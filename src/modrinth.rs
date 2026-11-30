@@ -14,6 +14,25 @@ pub struct SearchHit {
     pub downloads: u64,
     pub project_type: String,
     pub categories: Vec<String>,
+    /// D'où vient ce résultat : `modrinth` ou `curseforge`.
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// Page du projet sur le site d'origine.
+    #[serde(default)]
+    pub page_url: Option<String>,
+}
+
+fn default_source() -> String {
+    "modrinth".to_string()
+}
+
+/// Nom de fichier sans chemin : un nom venu d'Internet (`../../x`) ne doit jamais sortir du dossier de destination.
+pub fn safe_filename(name: &str) -> Result<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    if base.is_empty() || base == "." || base == ".." || base.contains('\0') {
+        anyhow::bail!("nom de fichier invalide dans la reponse du site : {name:?}");
+    }
+    Ok(base.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +94,8 @@ pub async fn search(
             project_type: h["project_type"].as_str().unwrap_or_default().to_string(),
             categories: h["categories"].as_array().cloned().unwrap_or_default()
                 .into_iter().filter_map(|c| c.as_str().map(String::from)).collect(),
+            source: default_source(),
+            page_url: h["slug"].as_str().map(|slug| format!("https://modrinth.com/{}/{slug}", h["project_type"].as_str().unwrap_or("mod"))),
         });
     }
     Ok(out)
@@ -129,11 +150,15 @@ pub async fn latest_matching_version(
 pub async fn download_version_file(client: &reqwest::Client, version: &ProjectVersion, dest_dir: &std::path::Path) -> Result<String> {
     let file = version.files.iter().find(|f| f.primary).or_else(|| version.files.first())
         .context("cette version Modrinth n'a aucun fichier")?;
+    let filename = safe_filename(&file.filename)?;
+    if file.url.is_empty() {
+        anyhow::bail!("aucune adresse de telechargement pour ce fichier");
+    }
     let bytes = client.get(&file.url).send().await?.error_for_status()?.bytes().await?;
     tokio::fs::create_dir_all(dest_dir).await?;
-    let dest = dest_dir.join(&file.filename);
+    let dest = dest_dir.join(&filename);
     tokio::fs::write(&dest, &bytes).await?;
-    Ok(file.filename.clone())
+    Ok(filename)
 }
 
 /// Given a sha1/sha512-less local jar, ask Modrinth's version-file lookup API
@@ -145,5 +170,18 @@ pub async fn identify_by_hash(client: &reqwest::Client, sha512_hex: &str) -> Res
         Ok(Some(resp.json().await?))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_file_names_cannot_escape_the_folder() {
+        assert_eq!(safe_filename("lithium-0.12.jar").unwrap(), "lithium-0.12.jar");
+        assert_eq!(safe_filename("../../etc/cron.d/x").unwrap(), "x");
+        assert_eq!(safe_filename("..\\..\\evil.jar").unwrap(), "evil.jar");
+        assert!(safe_filename("..").is_err() && safe_filename("").is_err() && safe_filename("dir/").is_err());
     }
 }

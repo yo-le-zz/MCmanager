@@ -3,6 +3,22 @@
 Toutes les versions notables de MCManager sont documentées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
+## [1.2.0] - 2026-11-30 (Boutique CurseForge, NeoForge run.sh/run.bat, icône, MOTD, explorateur, config partagée)
+### Nouveautés
+- **Boutique Modrinth + CurseForge** : choix de la source dans la Boutique (recherche, versions, installation). CurseForge demande une clé d'API gratuite (console.curseforge.com), enregistrée chiffrée côté serveur ou via `CURSEFORGE_API_KEY`.
+- **Forge / NeoForge** : lancement par `run.sh` / `run.bat` (plus `server.jar`), arguments JVM écrits dans `user_jvm_args.txt` (bloc géré par MCManager), `pause` retiré de `run.bat`. L'import détecte le script de lancement.
+- **Icône du serveur** : importer (redimensionnée en 64×64 PNG), récupérer depuis un autre serveur (ping), supprimer ; affichée dans la liste des serveurs, dont les cartes et boutons ont été refaits.
+- **Playit** : sortie réelle en texte brut (`--stdout`, sans couleurs ANSI), lien de réclamation et adresses publiques détectés et copiables.
+- **Configuration partagée** : apparence, console et langue sont enregistrées sur le serveur MCManager (`ui-config.json`) et suivent l'utilisateur d'un PC à l'autre.
+- **Explorateur de fichiers** : chemin affiché et copiable, fil d'Ariane, créer un dossier, renommer, déplacer, copier, supprimer (aussi en lot), télécharger ; fonctionne sur les serveurs distants.
+- **Fichiers plus gros** : taille maximale de l'éditeur configurable (Réglages, 1–256 Mo) ; au-delà, lecture de la fin du fichier (journaux).
+- **Images** : miniatures et aperçu des images dans l'explorateur.
+- **Éditeur de MOTD** : aperçu fidèle à la liste de Minecraft, couleurs, formats (gras, italique, souligné, barré, obfusqué), couleurs libres `&#rrggbb`, caractères spéciaux, générateur de dégradés, centrage, exemples ; écriture échappée (`\u00A7`) dans `server.properties` (`server-name` pour Bedrock).
+### Corrections
+- Boutique : nom de fichier téléchargé assaini (traversée de chemin), filtre de chargeur vide pour Vanilla.
+- Playit : l'agent mort n'est plus affiché comme actif.
+- Fichiers : tri insensible à la casse, noms invalides refusés, aperçu brut servi avec `nosniff` et CSP.
+
 ## [1.1.3] - 2026-11-21 (Bedrock, reprise des serveurs, transferts entre machines, modèles, HTTPS, migration)
 ### Minecraft Bedrock Edition
 - **Quatre serveurs Bedrock** : officiel Mojang (binaire natif, x86_64 Linux/Windows), officiel **Preview**, **PocketMine-MP** (PHP, tourne sur ARM) et **Nukkit** (Java, tourne sur ARM). Choix de l'édition dans l'assistant de création ; port UDP 19132 par défaut.

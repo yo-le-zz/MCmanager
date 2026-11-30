@@ -203,6 +203,7 @@ fn default_config(data_dir: &PathBuf) -> AppConfig {
         check_updates_on_start: true,
         data_dir: data_dir.to_string_lossy().to_string(),
         resume_servers: true,
+        editor_max_mb: crate::files::DEFAULT_EDITABLE_MB,
     }
 }
 

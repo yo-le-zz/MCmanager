@@ -41,6 +41,13 @@ pub struct FileEntry {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    /// Dernière modification (secondes Unix) ; absent si le système de fichiers ne la donne pas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+}
+
+fn modified_secs(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
 }
 
 pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<FileEntry>> {
@@ -53,21 +60,52 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<FileEntry>> {
             name: entry.file_name().to_string_lossy().to_string(),
             is_dir: meta.is_dir(),
             size_bytes: meta.len(),
+            modified: modified_secs(&meta),
         });
     }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
 }
 
-const MAX_EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
+/// Taille maximale d'un fichier ouvert dans l'éditeur quand rien n'est configuré (réglable dans Paramètres).
+pub const DEFAULT_EDITABLE_MB: u32 = 2;
+/// Plafond absolu du réglage : un navigateur ne sait pas manipuler sereinement plus dans un champ de texte.
+pub const MAX_EDITABLE_MB: u32 = 256;
 
 pub fn read_text_file(root: &Path, rel: &str) -> Result<String> {
+    read_text_file_max(root, rel, DEFAULT_EDITABLE_MB as u64 * 1024 * 1024)
+}
+
+/// Lit un fichier texte (UTF-8) d'au plus `max_bytes`.
+pub fn read_text_file_max(root: &Path, rel: &str, max_bytes: u64) -> Result<String> {
     let path = safe_join(root, rel)?;
-    let meta = std::fs::metadata(&path)?;
-    if meta.len() > MAX_EDITABLE_BYTES {
-        anyhow::bail!("fichier trop volumineux pour l'editeur (> 2 Mo)");
+    let meta = std::fs::metadata(&path).context("fichier introuvable")?;
+    if meta.is_dir() {
+        anyhow::bail!("c'est un dossier, pas un fichier");
     }
-    Ok(std::fs::read_to_string(path)?)
+    if meta.len() > max_bytes {
+        anyhow::bail!("fichier trop volumineux pour l'editeur ({} Mo, limite {} Mo - reglable dans Parametres)", meta.len().div_ceil(1_048_576), max_bytes / 1_048_576);
+    }
+    let bytes = std::fs::read(&path)?;
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("ce fichier n'est pas du texte (binaire ou encodage non UTF-8)"))
+}
+
+/// Les `max_bytes` derniers octets d'un fichier, en lecture seule (journaux géants). Renvoie (texte, tronqué ?).
+pub fn read_text_tail(root: &Path, rel: &str, max_bytes: u64) -> Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = safe_join(root, rel)?;
+    let mut f = std::fs::File::open(&path).context("fichier introuvable")?;
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.take(max_bytes).read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).to_string();
+    if start > 0 {
+        // On commence à une ligne entière : la première est presque sûrement coupée.
+        if let Some(i) = text.find('\n') { text = text[i + 1..].to_string(); }
+    }
+    Ok((text, start > 0))
 }
 
 pub fn write_text_file(root: &Path, rel: &str, content: &str) -> Result<()> {
@@ -87,6 +125,117 @@ pub fn delete_path(root: &Path, rel: &str) -> Result<()> {
         std::fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Un nom (pas un chemin) : ni séparateur, ni `..`, ni caractère interdit sous Windows.
+pub fn valid_entry_name(name: &str) -> Result<()> {
+    let n = name.trim();
+    if n.is_empty() || n != name || n == "." || n == ".." || n.contains(['/', '\\', '\0', ':', '*', '?', '"', '<', '>', '|']) || n.len() > 255 {
+        anyhow::bail!("nom invalide (pas de / \\ : * ? \" < > | ni espace en début ou fin)");
+    }
+    Ok(())
+}
+
+fn refuse_root(rel: &str) -> Result<()> {
+    if rel.trim_matches(['/', '\\']).is_empty() {
+        anyhow::bail!("impossible de modifier le dossier racine du serveur");
+    }
+    Ok(())
+}
+
+/// Crée un dossier (et ses parents) à l'intérieur du serveur.
+pub fn make_dir(root: &Path, rel: &str) -> Result<()> {
+    refuse_root(rel)?;
+    let path = safe_join(root, rel)?;
+    if path.exists() {
+        anyhow::bail!("ce nom existe deja");
+    }
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
+/// Déplace un fichier ou un dossier. La destination est le chemin complet final ; elle ne doit pas exister.
+pub fn move_path(root: &Path, from: &str, to: &str) -> Result<()> {
+    refuse_root(from)?;
+    refuse_root(to)?;
+    let src = safe_join(root, from)?;
+    let dst = safe_join(root, to)?;
+    if !src.exists() {
+        anyhow::bail!("element introuvable");
+    }
+    if dst.exists() {
+        anyhow::bail!("la destination existe deja (supprimez-la ou choisissez un autre nom)");
+    }
+    let (sc, dc) = (std::fs::canonicalize(&src)?, dst.parent().map(|p| std::fs::canonicalize(p)).transpose().context("dossier de destination introuvable")?);
+    if let Some(dc) = dc {
+        if src.is_dir() && dc.starts_with(&sc) {
+            anyhow::bail!("impossible de deplacer un dossier dans lui-meme");
+        }
+    }
+    std::fs::rename(&src, &dst).context("deplacement impossible")?;
+    Ok(())
+}
+
+/// Renomme un élément en gardant son dossier.
+pub fn rename_path(root: &Path, from: &str, new_name: &str) -> Result<String> {
+    refuse_root(from)?;
+    valid_entry_name(new_name)?;
+    let parent = from.trim_end_matches(['/', '\\']).rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let to = if parent.is_empty() { new_name.to_string() } else { format!("{parent}/{new_name}") };
+    move_path(root, from, &to)?;
+    Ok(to)
+}
+
+/// Copie un fichier ou un dossier (récursif). La destination ne doit pas exister.
+pub fn copy_path(root: &Path, from: &str, to: &str) -> Result<()> {
+    refuse_root(from)?;
+    refuse_root(to)?;
+    let src = safe_join(root, from)?;
+    let dst = safe_join(root, to)?;
+    if !src.exists() {
+        anyhow::bail!("element introuvable");
+    }
+    if dst.exists() {
+        anyhow::bail!("la destination existe deja");
+    }
+    if src.is_dir() {
+        let (sc, dp) = (std::fs::canonicalize(&src)?, dst.parent().map(std::fs::canonicalize).transpose().context("dossier de destination introuvable")?);
+        if dp.map(|d| d.starts_with(&sc)).unwrap_or(false) {
+            anyhow::bail!("impossible de copier un dossier dans lui-meme");
+        }
+        for entry in walkdir::WalkDir::new(&src).follow_links(false) {
+            let entry = entry?;
+            let rel_entry = entry.path().strip_prefix(&src)?;
+            let target = dst.join(rel_entry);
+            if entry.file_type().is_dir() {
+                std::fs::create_dir_all(&target)?;
+            } else if entry.file_type().is_file() {
+                if let Some(parent) = target.parent() { std::fs::create_dir_all(parent)?; }
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    } else {
+        if let Some(parent) = dst.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Type MIME servi pour un fichier ; `inline` = peut s'afficher dans la page (images), sinon téléchargement.
+pub fn mime_for(name: &str) -> (&'static str, bool) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        "bmp" => ("image/bmp", true),
+        "ico" => ("image/x-icon", true),
+        "svg" => ("image/svg+xml", true),
+        "json" | "mcmeta" => ("application/json", false),
+        "txt" | "log" | "properties" | "yml" | "yaml" | "toml" | "cfg" | "conf" | "json5" => ("text/plain; charset=utf-8", false),
+        _ => ("application/octet-stream", false),
+    }
 }
 
 pub async fn save_upload(root: &Path, rel_dir: &str, filename: &str, bytes: &[u8]) -> Result<()> {
@@ -275,6 +424,65 @@ pub fn import_zip_reader<R: std::io::Read + std::io::Seek>(root: &Path, rel_dir:
         extracted += 1;
     }
     Ok(extracted)
+}
+
+#[cfg(test)]
+mod fileops_tests {
+    use super::*;
+
+    fn tmp() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mcm-ops-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn move_rename_copy_mkdir_work_and_refuse_escapes() {
+        let d = tmp();
+        std::fs::create_dir_all(d.join("plugins/sub")).unwrap();
+        std::fs::write(d.join("a.txt"), "salut").unwrap();
+        make_dir(&d, "nouveau/dossier").unwrap();
+        assert!(d.join("nouveau/dossier").is_dir());
+        assert!(make_dir(&d, "nouveau").is_err(), "existe deja");
+
+        move_path(&d, "a.txt", "plugins/a.txt").unwrap();
+        assert!(!d.join("a.txt").exists() && d.join("plugins/a.txt").is_file());
+        assert_eq!(rename_path(&d, "plugins/a.txt", "b.txt").unwrap(), "plugins/b.txt");
+        assert!(d.join("plugins/b.txt").is_file());
+        copy_path(&d, "plugins", "copie").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("copie/b.txt")).unwrap(), "salut");
+        assert!(d.join("plugins/b.txt").is_file(), "la copie garde l'original");
+
+        // Refus : écraser, sortir du dossier, racine, dossier dans lui-même, noms invalides.
+        assert!(move_path(&d, "plugins/b.txt", "copie/b.txt").is_err());
+        assert!(move_path(&d, "plugins/b.txt", "../dehors.txt").is_err());
+        assert!(move_path(&d, "plugins", "plugins/sub/plugins").is_err());
+        assert!(copy_path(&d, "plugins", "plugins/sub/copie").is_err());
+        assert!(move_path(&d, "", "x").is_err());
+        assert!(rename_path(&d, "plugins/b.txt", "../x").is_err());
+        assert!(rename_path(&d, "plugins/b.txt", "a/b").is_err());
+        assert!(valid_entry_name("bon nom.txt").is_ok() && valid_entry_name(" mauvais").is_err() && valid_entry_name("C:x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn text_limits_and_tail() {
+        let d = tmp();
+        std::fs::write(d.join("petit.txt"), "ok").unwrap();
+        std::fs::write(d.join("gros.log"), "ligne1\nligne2\nligne3\nligne4\n").unwrap();
+        std::fs::write(d.join("bin.dat"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert_eq!(read_text_file_max(&d, "petit.txt", 10).unwrap(), "ok");
+        let e = read_text_file_max(&d, "gros.log", 10).unwrap_err().to_string();
+        assert!(e.contains("trop volumineux"), "{e}");
+        assert!(read_text_file_max(&d, "bin.dat", 100).unwrap_err().to_string().contains("pas du texte"));
+        let (t, truncated) = read_text_tail(&d, "gros.log", 14).unwrap();
+        assert!(truncated && t.ends_with("ligne4\n") && !t.contains("ligne1"), "{t:?}");
+        let (all, truncated) = read_text_tail(&d, "gros.log", 1000).unwrap();
+        assert!(!truncated && all.starts_with("ligne1"));
+        assert_eq!(mime_for("a.PNG"), ("image/png", true));
+        assert_eq!(mime_for("a.jar"), ("application/octet-stream", false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

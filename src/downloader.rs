@@ -145,6 +145,13 @@ pub async fn list_builds(client: &reqwest::Client, loader: Loader, mc_version: &
             out.reverse();
             Ok(out)
         }
+        Loader::Neoforge => {
+            let xml = client.get(format!("{NEOFORGE_MAVEN}/maven-metadata.xml")).send().await?.text().await?;
+            let mut out: Vec<BuildOption> = neoforge_versions_for(&xml, mc_version).into_iter()
+                .map(|v| BuildOption { label: v.clone(), value: v }).collect();
+            out.reverse();
+            Ok(out)
+        }
         _ => Ok(vec![]),
     }
 }
@@ -303,8 +310,21 @@ async fn download_forge(client: &reqwest::Client, mc_version: &str, loader_versi
     let installer_path = folder.join("forge-installer.jar");
     save_stream(client, &url, &installer_path).await?;
     run_installer(java_path, &installer_path, folder).await?;
-    let jar_name = find_server_jar(folder).await.unwrap_or_else(|| "server.jar".to_string());
+    let jar_name = launch_file_after_install(folder).await;
     Ok(DownloadResult { jar_name, loader_version: Some(forge_ver), runtime_path: None })
+}
+
+/// Versions NeoForge dont le numéro commence par `prefix` (ex. « 21.1 » pour Minecraft 1.21.1), de la plus
+/// ancienne à la plus récente, telles qu'elles sont listées dans le `maven-metadata.xml`.
+fn neoforge_versions_for(xml: &str, mc_version: &str) -> Vec<String> {
+    // NeoForge enlève le « 1. » : Minecraft 1.21.1 -> 21.1.x ; Minecraft 1.21 -> 21.0.x.
+    let short = mc_version.trim_start_matches("1.");
+    let prefix = if short.matches('.').count() == 0 { format!("{short}.0.") } else { format!("{short}.") };
+    xml.split("<version>").skip(1)
+        .filter_map(|s| s.split("</version>").next())
+        .filter(|v| v.starts_with(&prefix))
+        .map(|v| v.to_string())
+        .collect()
 }
 
 async fn download_neoforge(client: &reqwest::Client, mc_version: &str, loader_version: Option<&str>, folder: &Path, java_path: &str) -> Result<DownloadResult> {
@@ -312,20 +332,18 @@ async fn download_neoforge(client: &reqwest::Client, mc_version: &str, loader_ve
         Some(v) => v.to_string(),
         None => {
             let xml = client.get(format!("{NEOFORGE_MAVEN}/maven-metadata.xml")).send().await?.text().await?;
-            // Minimal XML scrape: pick versions whose prefix matches the MC version's minor+patch scheme (NeoForge drops the "1." prefix).
-            let short = mc_version.trim_start_matches("1.");
-            let candidates: Vec<&str> = xml.split("<version>").skip(1)
-                .filter_map(|s| s.split("</version>").next())
-                .filter(|v| v.starts_with(short))
-                .collect();
-            candidates.last().map(|s| s.to_string()).context("aucune version NeoForge pour cette version de Minecraft")?
+            let candidates = neoforge_versions_for(&xml, mc_version);
+            // On préfère la dernière version stable ; une « -beta » seulement s'il n'y a rien d'autre.
+            candidates.iter().rev().find(|v| !v.contains("beta") && !v.contains("alpha")).cloned()
+                .or_else(|| candidates.last().cloned())
+                .context("aucune version NeoForge pour cette version de Minecraft")?
         }
     };
     let url = format!("{NEOFORGE_MAVEN}/{neo_ver}/neoforge-{neo_ver}-installer.jar");
     let installer_path = folder.join("neoforge-installer.jar");
     save_stream(client, &url, &installer_path).await?;
     run_installer(java_path, &installer_path, folder).await?;
-    let jar_name = find_server_jar(folder).await.unwrap_or_else(|| "server.jar".to_string());
+    let jar_name = launch_file_after_install(folder).await;
     Ok(DownloadResult { jar_name, loader_version: Some(neo_ver), runtime_path: None })
 }
 
@@ -347,8 +365,83 @@ async fn run_installer(java_path: &str, installer_path: &Path, folder: &Path) ->
     Ok(())
 }
 
-/// After a Forge/NeoForge install, the launchable jar name varies by version
-/// (run.sh script, or a `*-server.jar` / `forge-*.jar` file). Best-effort scan.
+/// Fichier de lancement d'un serveur Forge / NeoForge juste après l'installation.
+///
+/// Depuis Minecraft 1.17 l'installeur ne produit plus de `server.jar` : il écrit `run.sh` (Linux, macOS),
+/// `run.bat` (Windows) et `user_jvm_args.txt`. C'est ce script qui est la bonne façon de lancer le serveur
+/// (il ajoute les bons arguments JVM et le bon classpath) — MCManager l'utilise donc tel quel.
+/// Les très vieux Forge (<= 1.16) n'ont pas de script : on retombe sur le `.jar` généré.
+async fn launch_file_after_install(folder: &Path) -> String {
+    if has_run_script(folder) {
+        #[cfg(windows)]
+        { let _ = strip_pause_from_run_bat(folder); }
+        return default_run_script_name().to_string();
+    }
+    find_server_jar(folder).await.unwrap_or_else(|| "server.jar".to_string())
+}
+
+/// Nom du script de lancement pour le système courant (affiché ; au démarrage MCManager choisit selon l'OS).
+pub fn default_run_script_name() -> &'static str {
+    if cfg!(windows) { "run.bat" } else { "run.sh" }
+}
+
+/// Vrai si le dossier contient les scripts de lancement générés par l'installeur Forge / NeoForge.
+pub fn has_run_script(folder: &Path) -> bool {
+    folder.join("run.sh").is_file() || folder.join("run.bat").is_file()
+}
+
+/// `run.bat` se termine par `pause` : avec une entrée standard redirigée, le processus ne finirait jamais
+/// et MCManager croirait le serveur encore démarré. On retire cette seule ligne (idempotent).
+pub fn strip_pause_from_run_bat(folder: &Path) -> Result<()> {
+    let path = folder.join("run.bat");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path)?;
+    if !text.lines().any(|l| l.trim().eq_ignore_ascii_case("pause")) {
+        return Ok(());
+    }
+    let crlf = text.contains("\r\n");
+    let kept: Vec<&str> = text.lines().filter(|l| !l.trim().eq_ignore_ascii_case("pause")).collect();
+    let mut out = kept.join(if crlf { "\r\n" } else { "\n" });
+    out.push_str(if crlf { "\r\n" } else { "\n" });
+    std::fs::write(&path, out)?;
+    Ok(())
+}
+
+const JVM_ARGS_BEGIN: &str = "# >>> MCManager (géré automatiquement, ne pas modifier entre ces lignes) >>>";
+const JVM_ARGS_END: &str = "# <<< MCManager <<<";
+
+/// Réécrit le bloc géré par MCManager dans `user_jvm_args.txt` (mémoire, drapeaux, arguments supplémentaires).
+/// `run.sh` / `run.bat` lisent ce fichier : c'est ainsi que les réglages de MCManager s'appliquent à Forge / NeoForge.
+/// Tout ce que l'utilisateur a écrit en dehors du bloc est conservé.
+pub fn write_user_jvm_args(folder: &Path, args: &[String]) -> Result<()> {
+    let path = folder.join("user_jvm_args.txt");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut outside = String::new();
+    let mut inside = false;
+    for line in existing.lines() {
+        if line.trim() == JVM_ARGS_BEGIN { inside = true; continue; }
+        if line.trim() == JVM_ARGS_END { inside = false; continue; }
+        if inside { continue; }
+        // Anciennes valeurs mémoire laissées par l'utilisateur : elles entreraient en conflit avec les nôtres.
+        let t = line.trim();
+        if t.starts_with("-Xms") || t.starts_with("-Xmx") { continue; }
+        outside.push_str(line);
+        outside.push('\n');
+    }
+    let mut out = outside.trim_end().to_string();
+    if !out.is_empty() { out.push_str("\n\n"); }
+    out.push_str(JVM_ARGS_BEGIN);
+    out.push('\n');
+    for a in args { out.push_str(a); out.push('\n'); }
+    out.push_str(JVM_ARGS_END);
+    out.push('\n');
+    std::fs::write(&path, out)?;
+    Ok(())
+}
+
+/// Best-effort scan for a launchable jar (très vieux Forge : `forge-*.jar`).
 async fn find_server_jar(folder: &Path) -> Option<String> {
     let mut entries = tokio::fs::read_dir(folder).await.ok()?;
     let mut best: Option<String> = None;
@@ -359,4 +452,50 @@ async fn find_server_jar(folder: &Path) -> Option<String> {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod forge_tests {
+    use super::*;
+
+    fn tmp() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mcm-forge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn neoforge_picks_matching_versions() {
+        let xml = "<versions><version>20.4.5</version><version>21.0.12</version><version>21.1.1</version><version>21.1.219</version><version>21.1.220-beta</version><version>21.10.3</version></versions>";
+        assert_eq!(neoforge_versions_for(xml, "1.21.1"), vec!["21.1.1", "21.1.219", "21.1.220-beta"]);
+        assert_eq!(neoforge_versions_for(xml, "1.21"), vec!["21.0.12"]);
+        assert_eq!(neoforge_versions_for(xml, "1.20.4"), vec!["20.4.5"]);
+    }
+
+    #[test]
+    fn run_script_detection_and_pause_removal() {
+        let d = tmp();
+        assert!(!has_run_script(&d));
+        std::fs::write(d.join("run.bat"), "@echo off\r\njava @user_jvm_args.txt %*\r\npause\r\n").unwrap();
+        assert!(has_run_script(&d));
+        strip_pause_from_run_bat(&d).unwrap();
+        let t = std::fs::read_to_string(d.join("run.bat")).unwrap();
+        assert!(!t.to_lowercase().contains("pause") && t.contains("java @user_jvm_args.txt"), "{t}");
+        assert!(t.contains("\r\n"), "fins de ligne conservées");
+        strip_pause_from_run_bat(&d).unwrap(); // idempotent
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn user_jvm_args_block_is_replaced_and_user_lines_kept() {
+        let d = tmp();
+        std::fs::write(d.join("user_jvm_args.txt"), "# Xmx and Xms set the maximum and minimum RAM usage\n# -Xmx4G\n-Xmx512M\n-Dmon.option=1\n").unwrap();
+        write_user_jvm_args(&d, &["-Xms1024M".into(), "-Xmx2048M".into()]).unwrap();
+        write_user_jvm_args(&d, &["-Xms2048M".into(), "-Xmx4096M".into()]).unwrap();
+        let t = std::fs::read_to_string(d.join("user_jvm_args.txt")).unwrap();
+        assert!(t.contains("-Dmon.option=1") && t.contains("# -Xmx4G"), "{t}");
+        assert!(t.contains("-Xmx4096M") && !t.contains("-Xmx2048M") && !t.contains("-Xmx512M"), "{t}");
+        assert_eq!(t.matches(JVM_ARGS_BEGIN).count(), 1, "un seul bloc géré");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

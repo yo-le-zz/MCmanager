@@ -268,6 +268,21 @@ pub struct AppConfig {
     /// Relancer au démarrage les serveurs qui tournaient quand MCManager s'est arrêté (mise à jour, redémarrage, coupure).
     #[serde(default = "default_true")]
     pub resume_servers: bool,
+    /// Taille maximale (en Mo) d'un fichier ouvert dans l'éditeur de l'onglet Fichiers. 0 = valeur par défaut.
+    #[serde(default = "default_editor_mb")]
+    pub editor_max_mb: u32,
+}
+
+fn default_editor_mb() -> u32 {
+    crate::files::DEFAULT_EDITABLE_MB
+}
+
+impl AppConfig {
+    /// Limite effective de l'éditeur, en octets (bornée pour ne pas bloquer le navigateur).
+    pub fn editor_max_bytes(&self) -> u64 {
+        let mb = if self.editor_max_mb == 0 { crate::files::DEFAULT_EDITABLE_MB } else { self.editor_max_mb };
+        mb.min(crate::files::MAX_EDITABLE_MB) as u64 * 1024 * 1024
+    }
 }
 
 fn default_true() -> bool {

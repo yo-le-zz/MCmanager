@@ -106,6 +106,30 @@ pub fn build_command(entry: &crate::models::ServerEntry, folder: &std::path::Pat
             }
             (cmd, "impossible de lancer PHP (PocketMine-MP exige PHP 8 avec l'extension pmmpthread : réinstallez le serveur pour télécharger le PHP officiel)".to_string())
         }
+        Runtime::Java if crate::downloader::has_run_script(folder) && matches!(entry.loader, crate::models::Loader::Forge | crate::models::Loader::Neoforge) => {
+            // Forge / NeoForge modernes : on lance le script généré par l'installeur (run.sh / run.bat), jamais server.jar.
+            // Les réglages de MCManager (mémoire, drapeaux, arguments) passent par user_jvm_args.txt, que le script lit.
+            let mut jvm_args = vec![format!("-Xms{}M", entry.xms_mb), format!("-Xmx{}M", entry.xmx_mb)];
+            if entry.aikar_flags {
+                jvm_args.extend(aikar_flags().into_iter().map(String::from));
+            }
+            jvm_args.extend(entry.extra_args.iter().cloned());
+            let _ = crate::downloader::write_user_jvm_args(folder, &jvm_args);
+            let mut cmd = if cfg!(windows) && folder.join("run.bat").is_file() {
+                let _ = crate::downloader::strip_pause_from_run_bat(folder);
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg("run.bat");
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.arg("run.sh");
+                c
+            };
+            cmd.arg("nogui");
+            // Le script appelle simplement « java » : on met le Java choisi dans MCManager en tête du PATH.
+            apply_java_to_env(&mut cmd, &entry.java_path);
+            (cmd, "impossible de lancer run.sh / run.bat (Java est-il installe ? verifiez le chemin Java dans les parametres)".to_string())
+        }
         Runtime::Java => {
             let mut cmd = Command::new(&entry.java_path);
             cmd.arg(format!("-Xms{}M", entry.xms_mb)).arg(format!("-Xmx{}M", entry.xmx_mb));
@@ -123,6 +147,21 @@ pub fn build_command(entry: &crate::models::ServerEntry, folder: &std::path::Pat
                 cmd.arg("nogui");
             }
             (cmd, "impossible de demarrer Java (verifiez le chemin Java dans les parametres)".to_string())
+        }
+    }
+}
+
+/// Fait trouver au script de lancement le Java configuré : son dossier passe en tête du `PATH` et `JAVA_HOME`
+/// est ajusté quand le chemin ressemble à `<jdk>/bin/java`. Un simple « java » (valeur par défaut) ne change rien.
+fn apply_java_to_env(cmd: &mut Command, java_path: &str) {
+    let p = std::path::Path::new(java_path);
+    let Some(bin_dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else { return };
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let old = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}{sep}{old}", bin_dir.display()));
+    if let Some(home) = bin_dir.parent() {
+        if bin_dir.file_name().map(|n| n == "bin").unwrap_or(false) {
+            cmd.env("JAVA_HOME", home);
         }
     }
 }

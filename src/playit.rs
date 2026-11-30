@@ -67,13 +67,6 @@ pub async fn start_agent(state: &AppState) -> Result<()> {
             anyhow::bail!("playit-agent tourne deja");
         }
     }
-    let mut cmd = Command::new(&path);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.stdin(Stdio::null());
-    let mut child = cmd.spawn().context("impossible de lancer playit-agent")?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
 
     // Fresh run: don't mix a previous session's output with this one.
     {
@@ -81,35 +74,148 @@ pub async fn start_agent(state: &AppState) -> Result<()> {
         backlog.clear();
     }
 
+    // Depuis la 0.15 l'agent affiche par défaut une interface de terminal (couleurs, curseur, écran redessiné) :
+    // illisible dans une console web. `--stdout` demande de vrais journaux, ligne par ligne. Une très ancienne
+    // version qui ne connaît pas l'option est relancée sans (elle écrit déjà du texte simple).
+    let mut child = spawn_agent(&path, true)?;
+    if let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_millis(1500), child.wait()).await {
+        if !status.success() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), e.read_to_string(&mut err)).await;
+            }
+            if looks_like_unknown_flag(&err) {
+                child = spawn_agent(&path, false)?;
+            } else {
+                for l in err.lines() {
+                    push_backlog(state, &clean_line(l)).await;
+                }
+                anyhow::bail!("playit-agent s'est arrete immediatement ({status}) : {}", err.trim());
+            }
+        }
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
     {
         let mut guard = state.playit_child.write().await;
         *guard = Some(child);
     }
 
     if let Some(out) = stdout {
-        let tx = state.playit_tx.clone();
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                push_backlog(&state, &line).await;
-                let _ = tx.send(line);
-            }
-        });
+        spawn_line_reader(state.clone(), out);
     }
     if let Some(err) = stderr {
-        let tx = state.playit_tx.clone();
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                push_backlog(&state, &line).await;
-                let _ = tx.send(line);
-            }
-        });
+        spawn_line_reader(state.clone(), err);
     }
 
     Ok(())
+}
+
+fn spawn_agent(path: &str, plain_logs: bool) -> Result<tokio::process::Child> {
+    let mut cmd = Command::new(path);
+    if plain_logs {
+        cmd.arg("--stdout");
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.stdin(Stdio::null());
+    // Pas de terminal : certains programmes désactivent ainsi leurs couleurs.
+    cmd.env("NO_COLOR", "1").env("TERM", "dumb");
+    cmd.kill_on_drop(true);
+    cmd.spawn().context("impossible de lancer playit-agent")
+}
+
+fn looks_like_unknown_flag(stderr: &str) -> bool {
+    let l = stderr.to_ascii_lowercase();
+    l.contains("unexpected argument") || l.contains("unrecognized") || l.contains("unknown option") || l.contains("unknown argument")
+}
+
+fn spawn_line_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(state: AppState, reader: R) {
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = clean_line(&line);
+            if line.is_empty() {
+                continue;
+            }
+            push_backlog(&state, &line).await;
+            let _ = state.playit_tx.send(line);
+        }
+    });
+}
+
+/// Retire les séquences d'échappement ANSI (couleurs, déplacements du curseur, effacement d'écran), les retours
+/// chariot et les caractères de contrôle : ce qui reste est du texte simple, tel qu'on le lirait dans un journal.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                // CSI : ESC [ paramètres... octet final (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) { break; }
+                    }
+                }
+                // OSC : ESC ] ... BEL ou ESC \
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\u{7}' { break; }
+                        if n == '\u{1b}' { chars.next(); break; }
+                    }
+                }
+                // Autres séquences à deux caractères (ESC ( B, ESC 7...) : on retire le caractère suivant.
+                Some(_) => { chars.next(); }
+                None => {}
+            }
+        } else if c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn clean_line(line: &str) -> String {
+    // Un « \r » au milieu d'une ligne = l'agent a réécrit la ligne : on garde la dernière version.
+    let last = line.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or("");
+    strip_ansi(last).trim_end().to_string()
+}
+
+/// Ce que l'interface affiche proprement au-dessus du journal : lien de réclamation et adresses publiques.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PlayitInfo {
+    pub claim_url: Option<String>,
+    pub addresses: Vec<String>,
+}
+
+const PUBLIC_SUFFIXES: [&str; 6] = [".playit.gg", ".joinmc.link", ".ply.gg", ".gl.at.ply.gg", ".at.ply.gg", ".playit.plus"];
+
+pub fn extract_info(lines: &[String]) -> PlayitInfo {
+    let mut info = PlayitInfo::default();
+    for line in lines {
+        for raw in line.split_whitespace() {
+            let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'));
+            if tok.starts_with("https://playit.gg/claim/") || tok.starts_with("https://playit.gg/mc/") {
+                // La dernière URL de réclamation affichée est la bonne (un code expire et est renouvelé).
+                info.claim_url = Some(tok.trim_end_matches(|c: char| matches!(c, '.' | ':')).to_string());
+                continue;
+            }
+            let host = tok.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('.');
+            let hostname = host.split(':').next().unwrap_or("");
+            if hostname.contains('.') && PUBLIC_SUFFIXES.iter().any(|s| hostname.ends_with(s)) && !hostname.starts_with("playit.gg") && !hostname.starts_with("api.") {
+                let host = host.to_string();
+                if !info.addresses.contains(&host) {
+                    info.addresses.push(host);
+                }
+            }
+        }
+    }
+    info
 }
 
 /// Cap kept in sync with `state::CONSOLE_BACKLOG` used for per-server consoles.
@@ -134,9 +240,57 @@ pub async fn stop_agent(state: &AppState) -> Result<()> {
 }
 
 pub async fn status(state: &AppState) -> (bool, Option<String>) {
+    // Un agent qui s'est arrêté seul (crash, secret refusé) ne doit pas rester affiché « en cours d'exécution ».
+    {
+        let mut guard = state.playit_child.write().await;
+        if let Some(child) = guard.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+            }
+        }
+    }
     let running = state.playit_child.read().await.is_some();
     let path = state.config.read().await.playit_path.clone();
     (running, path)
+}
+
+/// Lien de réclamation et adresses publiques repérés dans le journal courant.
+pub async fn info(state: &AppState) -> PlayitInfo {
+    extract_info(&state.playit_backlog.read().await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_sequences_are_removed() {
+        assert_eq!(strip_ansi("\u{1b}[31mErreur\u{1b}[0m : rien"), "Erreur : rien");
+        assert_eq!(strip_ansi("\u{1b}[2J\u{1b}[1;1Htexte"), "texte");
+        assert_eq!(strip_ansi("\u{1b}]0;titre\u{7}ok"), "ok");
+        assert_eq!(strip_ansi("a\u{0}b\u{7}c"), "abc");
+        assert_eq!(clean_line("ancien\rnouveau\u{1b}[0m"), "nouveau");
+    }
+
+    #[test]
+    fn claim_url_and_addresses_are_found() {
+        let log = vec![
+            "\u{1b}[0m".to_string(),
+            "Visit https://playit.gg/claim/abc123def to setup the agent".to_string(),
+            "tunnel ready: mon-serveur.gl.joinmc.link:25565 -> 127.0.0.1:25565".to_string(),
+            "Visit https://playit.gg/claim/zzz999.".to_string(),
+            "dial https://api.playit.gg/agent/routing".to_string(),
+        ];
+        let info = extract_info(&log);
+        assert_eq!(info.claim_url.as_deref(), Some("https://playit.gg/claim/zzz999"), "la dernière URL de réclamation");
+        assert_eq!(info.addresses, vec!["mon-serveur.gl.joinmc.link:25565".to_string()]);
+    }
+
+    #[test]
+    fn unknown_flag_detection() {
+        assert!(looks_like_unknown_flag("error: unexpected argument '--stdout' found"));
+        assert!(!looks_like_unknown_flag("connection refused"));
+    }
 }
 
 /// Looks for a playit-agent already installed on this machine (e.g. via the

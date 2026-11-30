@@ -160,7 +160,9 @@
     if (window.BackgroundFX) window.BackgroundFX.configure(a);
   }
 
-  const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(current)); } catch {} };
+  // Copie locale (affichage immédiat sans flash) + notification : app.js l'envoie au serveur, qui garde la configuration.
+  const notify = (value) => { try { if (typeof window.Appearance.onChange === "function") window.Appearance.onChange(value); } catch {} };
+  const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(current)); } catch {} notify(current); };
 
   window.Appearance = {
     ACCENTS, DEFAULTS, TOKENS, hexToRgb, isHex, derive, snapshot, cleanCustom, sanitizeCss, luminance,
@@ -182,7 +184,10 @@
     },
     // Palette complète depuis deux couleurs.
     deriveFrom(bg, text) { this.set({ theme: "custom", custom: derive(bg, text) }); },
-    reset() { current = { ...DEFAULTS }; try { localStorage.removeItem(KEY); } catch {} apply(); },
+    reset() { current = { ...DEFAULTS }; try { localStorage.removeItem(KEY); } catch {} apply(); notify(null); },
+    // Charge l'apparence enregistrée par le serveur (validée comme tout le reste) sans la renvoyer au serveur.
+    load(obj) { try { current = sanitizeState(obj); localStorage.setItem(KEY, JSON.stringify(current)); } catch {} apply(); },
+    onChange: null,
     exportJson() {
       const c = current.custom || snapshot(resolvedTheme(current));
       return JSON.stringify({ mcmanagerTheme: 1, accent: current.accent, colors: c, css: current.customCss }, null, 2);

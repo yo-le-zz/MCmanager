@@ -25,6 +25,7 @@ const TRANSLATIONS = {
     "nav.schematics": "Schematics",
     "nav.whitelist": "Liste blanche",
     "nav.properties": "Propriétés serveur",
+    "nav.motd": "MOTD",
     "nav.backups": "Sauvegardes",
     "nav.stats": "Statistiques",
     "nav.network": "Réseau (playit.gg)",
@@ -100,6 +101,7 @@ const TRANSLATIONS = {
     "nav.schematics": "Schematics",
     "nav.whitelist": "Whitelist",
     "nav.properties": "Server properties",
+    "nav.motd": "MOTD",
     "nav.backups": "Backups",
     "nav.stats": "Statistics",
     "nav.network": "Network (playit.gg)",
@@ -175,6 +177,7 @@ const TRANSLATIONS = {
     "nav.schematics": "Schematics",
     "nav.whitelist": "Lista blanca",
     "nav.properties": "Propiedades del servidor",
+    "nav.motd": "MOTD",
     "nav.backups": "Copias de seguridad",
     "nav.stats": "Estadísticas",
     "nav.network": "Red (playit.gg)",
@@ -253,6 +256,7 @@ function setLang(lang) {
   if (!SUPPORTED_LANGS.includes(lang)) return;
   state.lang = lang;
   localStorage.setItem("mcmanager-lang", lang);
+  if (typeof pushSharedConfig === "function") pushSharedConfig({ lang });
   document.documentElement.lang = lang;
   applyStaticTranslations();
   render();

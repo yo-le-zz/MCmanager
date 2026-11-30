@@ -83,7 +83,7 @@ function applyAccess() {
   for (const v of ["network", "remote", "domains", "settings", "assistant"]) {
     $(`#nav .nav-item[data-view="${v}"]`)?.classList.toggle("hidden", !admin);
   }
-  for (const v of ["files", "addons", "marketplace", "schematics", "whitelist", "properties", "backups"]) {
+  for (const v of ["files", "addons", "marketplace", "schematics", "whitelist", "properties", "motd", "backups"]) {
     $(`#nav .nav-item[data-view="${v}"]`)?.classList.toggle("hidden", !can("manage"));
   }
   // Les droits viennent d'abord, puis l'édition du serveur actif (Bedrock masque Marketplace et Schematics) : sinon l'un défait l'autre.
@@ -339,7 +339,131 @@ function getConsoleAppearance() {
 function setConsoleAppearance(partial) {
   const merged = { ...getConsoleAppearance(), ...partial };
   localStorage.setItem("mcmanager-console-appearance", JSON.stringify(merged));
+  pushSharedConfig({ console: merged });
   applyConsoleAppearance();
+}
+
+// ───────────────────────── configuration partagée (gardée par le serveur) ─────────────────────────
+//
+// Thème, police de la console et langue ne sont plus propres à un navigateur : le serveur MCManager les conserve
+// (ui-config.json) et chaque ordinateur qui ouvre l'interface les retrouve. Le localStorage ne sert plus que de
+// copie pour afficher sans flash. Un compte non administrateur ne peut pas modifier la configuration partagée :
+// ses réglages restent alors locaux.
+
+const sharedCfg = { ready: false, canWrite: true, timer: null, pending: {} };
+
+function pushSharedConfig(patch) {
+  Object.assign(sharedCfg.pending, patch);
+  if (!sharedCfg.ready || !sharedCfg.canWrite) return;
+  clearTimeout(sharedCfg.timer);
+  sharedCfg.timer = setTimeout(async () => {
+    const body = sharedCfg.pending;
+    sharedCfg.pending = {};
+    try { await api("/ui-config", { method: "PUT", body: JSON.stringify(body), quiet: true }); }
+    catch { sharedCfg.canWrite = false; }
+  }, 500);
+}
+
+async function loadSharedConfig() {
+  let remote = null;
+  try { remote = await api("/ui-config", { quiet: true }); } catch { /* ancienne instance ou accès refusé : copie locale */ }
+  if (remote && typeof remote === "object") {
+    if (remote.appearance && window.Appearance) window.Appearance.load(remote.appearance);
+    if (remote.console && typeof remote.console === "object") {
+      try { localStorage.setItem("mcmanager-console-appearance", JSON.stringify(remote.console)); } catch {}
+      applyConsoleAppearance();
+    }
+    if (typeof remote.lang === "string" && SUPPORTED_LANGS.includes(remote.lang) && remote.lang !== state.lang) {
+      state.lang = remote.lang;
+      try { localStorage.setItem("mcmanager-lang", remote.lang); } catch {}
+      document.documentElement.lang = remote.lang;
+      if (typeof applyStaticTranslations === "function") applyStaticTranslations();
+    }
+    // Première fois avec ce serveur : ce que ce navigateur avait déjà devient la configuration commune.
+    const seed = {};
+    try {
+      if (!remote.appearance && localStorage.getItem("mcm-appearance")) seed.appearance = window.Appearance.get();
+      if (!remote.console && localStorage.getItem("mcmanager-console-appearance")) seed.console = getConsoleAppearance();
+      if (!remote.lang && localStorage.getItem("mcmanager-lang")) seed.lang = state.lang;
+    } catch {}
+    Object.assign(sharedCfg.pending, seed);
+  }
+  sharedCfg.ready = true;
+  if (Object.keys(sharedCfg.pending).length) pushSharedConfig({});
+}
+if (window.Appearance) window.Appearance.onChange = (value) => pushSharedConfig({ appearance: value });
+
+// ───────────────────────── boîtes de saisie et de choix de dossier ─────────────────────────
+
+function promptDialog(message, defaultValue = "", { confirmLabel = "OK", cancelLabel = "Annuler", placeholder = "" } = {}) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.className = "login-overlay";
+    ov.style.zIndex = 1100;
+    ov.innerHTML = `<div class="login-box" role="dialog" aria-modal="true">
+      <div style="white-space:pre-wrap;line-height:1.5">${escapeHtml(String(message))}</div>
+      <input id="pd-input" style="width:100%" placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(defaultValue)}">
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px">
+        <button class="btn-ghost" data-r="0">${escapeHtml(cancelLabel)}</button>
+        <button class="btn-blue" data-r="1">${escapeHtml(confirmLabel)}</button>
+      </div></div>`;
+    const input = ov.querySelector("#pd-input");
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); ov.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } else if (e.key === "Enter") { e.stopPropagation(); done(input.value); } };
+    ov.addEventListener("click", (e) => { const r = e.target.dataset?.r; if (r !== undefined) done(r === "1" ? input.value : null); else if (e.target === ov) done(null); });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(ov);
+    input.focus();
+    const dot = defaultValue.lastIndexOf(".");
+    input.setSelectionRange(0, dot > 0 ? dot : defaultValue.length); // renommer : on sélectionne le nom, pas l'extension
+  });
+}
+
+// Choix d'un dossier du serveur (y compris sur une machine distante) : on descend de dossier en dossier.
+function pickFolder(serverId, startPath = "", { title = "Choisir un dossier", confirmLabel = "Choisir ce dossier", disabledPaths = [] } = {}) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.className = "login-overlay";
+    ov.style.zIndex = 1100;
+    ov.innerHTML = `<div class="login-box" role="dialog" aria-modal="true" style="width:min(520px,94vw)">
+      <b>${escapeHtml(title)}</b>
+      <div class="pathbar" id="pf-path"></div>
+      <div class="pf-list" id="pf-list"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px">
+        <button class="btn-ghost" data-r="0">Annuler</button>
+        <button class="btn-blue" data-r="1" id="pf-ok">${escapeHtml(confirmLabel)}</button>
+      </div></div>`;
+    let cur = startPath;
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); ov.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    async function show(path) {
+      cur = path;
+      const parts = path ? path.split("/") : [];
+      $("#pf-path", ov).innerHTML = `<button class="crumb" data-p="">/ serveur</button>` + parts.map((seg, i) => `<span class="sep">›</span><button class="crumb" data-p="${escapeHtml(parts.slice(0, i + 1).join("/"))}">${escapeHtml(seg)}</button>`).join("");
+      const list = $("#pf-list", ov);
+      list.innerHTML = '<div class="empty-state">Chargement…</div>';
+      try {
+        const entries = await api(`/servers/${serverId}/files?path=${encodeURIComponent(path)}`, { quiet: true });
+        const dirs = entries.filter((e) => e.is_dir);
+        list.innerHTML = dirs.map((d) => {
+          const full = path ? `${path}/${d.name}` : d.name;
+          return `<div class="file-row${disabledPaths.includes(full) ? " disabled" : ""}" data-p="${escapeHtml(full)}"><span>${ico("folder")} ${escapeHtml(d.name)}</span></div>`;
+        }).join("") || '<div class="empty-state">Aucun sous-dossier.</div>';
+      } catch (err) { list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`; }
+      $("#pf-ok", ov).disabled = disabledPaths.includes(path);
+    }
+    ov.addEventListener("click", (e) => {
+      const crumb = e.target.closest(".crumb");
+      if (crumb) { show(crumb.dataset.p); return; }
+      const row = e.target.closest(".file-row[data-p]");
+      if (row && !row.classList.contains("disabled")) { show(row.dataset.p); return; }
+      const r = e.target.dataset?.r;
+      if (r !== undefined) done(r === "1" ? cur : null); else if (e.target === ov) done(null);
+    });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(ov);
+    show(startPath);
+  });
 }
 
 function applyConsoleAppearance() {
@@ -369,6 +493,7 @@ async function render() {
       case "schematics": return isBedrock(cur) ? renderNotForBedrock("Schematics", dcT("Schematics are a Java (WorldEdit) feature. On Bedrock, import a whole world (.mcworld) in “Packs & worlds”.", "Les schematics sont une fonction Java (WorldEdit). En Bedrock, importez un monde entier (.mcworld) dans « Packs &amp; mondes ».")) : renderSchematics();
       case "whitelist": return isBedrock(cur) ? renderBedrockAllowlist() : renderWhitelist();
       case "properties": return isBedrock(cur) ? renderBedrockProperties() : renderProperties();
+      case "motd": return renderMotd();
       case "backups": return renderBackups();
       case "stats": return renderStats();
       case "network": return renderNetwork();
@@ -653,21 +778,46 @@ async function renderServers() {
   if (state.servers.length === 0) {
     list.innerHTML = '<div class="empty-state">Aucun serveur. Cliquez sur "Nouveau serveur" pour commencer — MCManager télécharge et configure tout automatiquement.</div>';
   } else {
+    const iconV = Date.now();
     list.innerHTML = state.servers.map((s) => `
-      <div class="stat-card">
-        <div class="label">${escapeHtml(loaderLabel(s))} · ${s.mc_version}${isBedrock(s) ? ` · UDP ${s.port}` : ""}</div>
-        <div class="value" style="font-size:16px">${escapeHtml(s.name)}</div>
-        ${s.remote ? `<div style="margin-top:6px">${remoteTag(s)}</div>` : ""}
-        ${s.domain ? `<div style="margin-top:6px;font-size:12px;color:var(--subtext1)" title="Domaine configuré dans l'onglet Réseau">${ico("globe")} ${escapeHtml(s.domain)}${s.public_port && s.public_port !== 25565 ? ":" + s.public_port : ""}</div>` : ""}
-        <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn-ghost" data-open="${s.id}">Ouvrir</button>
-          ${s.remote ? "" : `<button class="btn-ghost" data-explorer="${s.id}">${ico("folder-open")} ${t('files.openExplorer')}</button>`}
-          <a class="btn-ghost" style="text-decoration:none;display:inline-flex;align-items:center" href="/api/servers/${s.id}/files/export?path=" title="Télécharger tout le serveur en .zip (réimportable via « Importer un serveur existant »)">${ico("upload")} Exporter</a>
-          ${isAdmin() && !s.remote ? `<button class="btn-ghost" data-tpl-save="${s.id}" title="${dcT("Save this server's configuration as a reusable template", "Enregistrer la configuration de ce serveur comme modèle réutilisable")}">${ico("copy")} ${dcT("Template", "Modèle")}</button>` : ""}
-          ${isAdmin() ? `<button class="btn-red" data-del="${s.id}">${t('common.delete')}</button>` : ""}
+      <div class="srv-card">
+        <div class="srv-head">
+          <span class="srv-icon">${serverIconImg(s, iconV)}</span>
+          <div class="srv-title">
+            <div class="srv-name" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</div>
+            <div class="srv-sub">${escapeHtml(loaderLabel(s))} · ${escapeHtml(s.mc_version)}${isBedrock(s) ? ` · UDP ${s.port}` : ""}</div>
+          </div>
+          <details class="srv-menu">
+            <summary aria-label="${dcT("More actions", "Plus d'actions")}">${ico("ellipsis-vertical")}</summary>
+            <div class="srv-menu-pop">
+              ${s.remote ? "" : `<button data-explorer="${s.id}">${ico("folder-open")} ${t('files.openExplorer')}</button>`}
+              <button data-icon-edit="${s.id}">${ico("image")} ${dcT("Server icon…", "Icône du serveur…")}</button>
+              <a href="/api/servers/${s.id}/files/export?path=" title="Télécharger tout le serveur en .zip (réimportable via « Importer un serveur existant »)">${ico("download")} ${dcT("Export (.zip)", "Exporter (.zip)")}</a>
+              ${isAdmin() && !s.remote ? `<button data-tpl-save="${s.id}" title="${dcT("Save this server's configuration as a reusable template", "Enregistrer la configuration de ce serveur comme modèle réutilisable")}">${ico("copy")} ${dcT("Save as template", "Enregistrer comme modèle")}</button>` : ""}
+              ${isAdmin() ? `<button class="danger" data-del="${s.id}">${ico("trash-2")} ${t('common.delete')}</button>` : ""}
+            </div>
+          </details>
         </div>
+        ${s.remote || s.domain ? `<div class="srv-tags">
+          ${s.remote ? remoteTag(s) : ""}
+          ${s.domain ? `<span class="srv-domain" title="Domaine configuré dans l'onglet Réseau">${ico("globe")} ${escapeHtml(s.domain)}${s.public_port && s.public_port !== 25565 ? ":" + s.public_port : ""}</span>` : ""}
+        </div>` : ""}
+        <button class="btn-blue srv-open" data-open="${s.id}">${ico("terminal")} ${dcT("Open", "Ouvrir")}</button>
       </div>
     `).join("");
+    // Une icône absente (404) laisse la place à une pastille avec l'initiale du serveur.
+    $$(".srv-icon img", list).forEach((img) => img.addEventListener("error", () => {
+      img.replaceWith(Object.assign(document.createElement("span"), { className: "srv-icon-fallback", textContent: (img.dataset.name || "?").trim().charAt(0).toUpperCase() || "?" }));
+    }));
+    $$("[data-icon-edit]").forEach((b) => b.addEventListener("click", () => {
+      const srv = state.servers.find((x) => x.id === b.dataset.iconEdit);
+      b.closest("details")?.removeAttribute("open");
+      if (srv) openIconDialog(srv, () => renderServers());
+    }));
+    if (!window.__srvMenuClose) {
+      window.__srvMenuClose = true;
+      document.addEventListener("click", (e) => { $$(".srv-menu[open]").forEach((d) => { if (!d.contains(e.target)) d.removeAttribute("open"); }); }, true);
+    }
     $$("[data-tpl-save]").forEach((b) => b.addEventListener("click", () => openTemplates(b.dataset.tplSave)));
     $$("[data-open]").forEach((b) => b.addEventListener("click", () => {
       state.currentServerId = b.dataset.open;
@@ -710,6 +860,89 @@ async function renderServers() {
     $("#import-form").classList.add("hidden");
     openTemplates(null);
   });
+}
+
+// ───────────────────────── icône du serveur ─────────────────────────
+
+function serverIconImg(srv, v = Date.now()) {
+  return `<img src="/api/servers/${srv.id}/icon?v=${v}" data-name="${escapeHtml(srv.name)}" alt="" width="48" height="48">`;
+}
+
+// Le navigateur fait le travail d'image : recadrage au carré puis réduction en 64x64, exactement ce que le jeu attend.
+async function imageFileToPng64(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(dcT("This file is not an image the browser can read.", "Ce fichier n'est pas une image lisible par le navigateur.")));
+      el.src = url;
+    });
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+    if (!w || !h) throw new Error(dcT("Empty image.", "Image vide."));
+    const side = Math.min(w, h);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, 64, 64);
+    return await new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Conversion impossible"))), "image/png"));
+  } finally { URL.revokeObjectURL(url); }
+}
+
+function openIconDialog(srv, onChange) {
+  const ov = document.createElement("div");
+  ov.className = "login-overlay";
+  ov.style.zIndex = 1100;
+  ov.innerHTML = `<div class="login-box" role="dialog" aria-modal="true" style="width:min(460px,94vw)">
+    <b>${dcT("Icon of", "Icône de")} « ${escapeHtml(srv.name)} »</b>
+    <div style="display:flex;gap:14px;align-items:center">
+      <span class="srv-icon big" id="ic-prev">${serverIconImg(srv)}</span>
+      <p class="meta" style="margin:0">${dcT("Minecraft shows this 64×64 image next to the server in its list. Any image works: it is cropped to a square and resized for you.", "Minecraft affiche cette image 64×64 à côté du serveur dans sa liste. N'importe quelle image convient : elle est recadrée en carré et redimensionnée pour vous.")}</p>
+    </div>
+    <label class="btn-blue" style="cursor:pointer;text-align:center">${ico("upload")} ${dcT("Import an image…", "Importer une image…")}<input type="file" id="ic-file" accept="image/*" class="hidden"></label>
+    <div class="form-row"><label>${dcT("Or grab the icon of another server (address)", "Ou récupérer l'icône d'un autre serveur (adresse)")}</label>
+      <div style="display:flex;gap:8px"><input id="ic-addr" style="flex:1" placeholder="play.exemple.fr  ou  play.exemple.fr:25565"><button class="btn-ghost" id="ic-grab">${ico("download")} ${dcT("Grab", "Récupérer")}</button></div></div>
+    <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap">
+      <button class="btn-red" id="ic-del">${ico("trash-2")} ${dcT("Remove the icon", "Supprimer l'icône")}</button>
+      <button class="btn-ghost" id="ic-close">${dcT("Close", "Fermer")}</button>
+    </div></div>`;
+  let changed = false;
+  const close = () => { document.removeEventListener("keydown", onKey, true); ov.remove(); if (changed && onChange) onChange(); };
+  const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  const refreshPreview = () => {
+    changed = true;
+    $("#ic-prev", ov).innerHTML = serverIconImg(srv);
+    $$("img", $("#ic-prev", ov)).forEach((img) => img.addEventListener("error", () => { img.replaceWith(Object.assign(document.createElement("span"), { className: "srv-icon-fallback", textContent: srv.name.trim().charAt(0).toUpperCase() || "?" })); }));
+  };
+  refreshPreview(); changed = false;
+  $("#ic-close", ov).addEventListener("click", close);
+  ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
+  $("#ic-file", ov).addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const blob = await imageFileToPng64(file);
+      const res = await fetch(`/api/servers/${srv.id}/icon`, { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Erreur ${res.status}`);
+      toast(dcT("Icon updated. Restart the server for Minecraft to pick it up.", "Icône mise à jour. Redémarrez le serveur pour que Minecraft la prenne en compte."), "success");
+      refreshPreview();
+    } catch (err) { toast(err.message, "error"); }
+    e.target.value = "";
+  });
+  $("#ic-grab", ov).addEventListener("click", async () => {
+    try {
+      const r = await api(`/servers/${srv.id}/icon/fetch`, { method: "POST", body: JSON.stringify({ address: $("#ic-addr", ov).value }), quiet: true });
+      toast(dcT(`Icon grabbed from ${r.from}.`, `Icône récupérée depuis ${r.from}.`), "success");
+      refreshPreview();
+    } catch (err) { toast(err.message, "error"); }
+  });
+  $("#ic-del", ov).addEventListener("click", async () => {
+    try { await api(`/servers/${srv.id}/icon`, { method: "DELETE" }); toast(dcT("Icon removed.", "Icône supprimée."), "success"); refreshPreview(); } catch { /* toast */ }
+  });
+  document.addEventListener("keydown", onKey, true);
+  document.body.appendChild(ov);
 }
 
 // Modèles de serveur : enregistrer la configuration d'un serveur (plugins, réglages, éventuellement le monde) puis en créer d'autres en un clic.
@@ -1162,81 +1395,220 @@ function renderConsole() {
 }
 
 // ───────────────────────── files ─────────────────────────
+//
+// Explorateur complet : chemin cliquable, renommer / déplacer / copier / supprimer / télécharger (fichier ou dossier),
+// création de dossiers et de fichiers, sélection multiple, aperçu des images, éditeur avec limite de taille réglable
+// et lecture de la fin des très gros fichiers. Tout passe par l'API du serveur : ça fonctionne donc à l'identique
+// sur un serveur Minecraft hébergé par une machine distante (où l'explorateur de fichiers du système est inutilisable).
+
+const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"];
+const extOf = (name) => (name.includes(".") ? name.split(".").pop().toLowerCase() : "");
+const isImageName = (n) => IMAGE_EXT.includes(extOf(n));
+const joinPath = (dir, name) => (dir ? `${dir}/${name}` : name);
+const rawUrl = (id, p, download) => `/api/servers/${id}/files/raw?path=${encodeURIComponent(p)}${download ? "&download=1" : ""}`;
+const fmtMtime = (sec) => { try { return sec ? new Date(sec * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : ""; } catch { return ""; } };
+function copyName(name, taken) {
+  const dot = name.lastIndexOf(".");
+  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  let candidate = `${base} - copie${ext}`, i = 2;
+  while (taken.has(candidate)) candidate = `${base} - copie ${i++}${ext}`;
+  return candidate;
+}
 
 async function renderFiles(path = "") {
   const s = currentServer();
   state.currentPath = path;
   const content = $("#content");
-  const entries = await api(`/servers/${s.id}/files?path=${encodeURIComponent(path)}`);
+  let entries = [];
+  try { entries = await api(`/servers/${s.id}/files?path=${encodeURIComponent(path)}`); } catch { /* le toast explique ; on affiche un dossier vide */ }
+  const names = new Set(entries.map((e) => e.name));
+  const sizes = Object.fromEntries(entries.map((e) => [e.name, e.size_bytes]));
+  const selected = new Set();
+  let dirty = false;
+
+  const parts = path ? path.split("/") : [];
+  const crumbs = `<button class="crumb" data-p="">${ico("folder")} serveur</button>` + parts.map((seg, i) => `<span class="sep">›</span><button class="crumb" data-p="${escapeHtml(parts.slice(0, i + 1).join("/"))}">${escapeHtml(seg)}</button>`).join("");
+  const absolute = s.folder ? `${s.folder}${path ? (s.folder.includes("\\") ? "\\" : "/") + path.replace(/\//g, s.folder.includes("\\") ? "\\" : "/") : ""}` : "";
+
   content.innerHTML = `
     <h1>${t('view.files')} — ${escapeHtml(s.name)}</h1>
-    <div class="subtitle">Chemin actuel : /${escapeHtml(path)}</div>
+    <div class="pathbar-row">
+      <div class="pathbar" id="f-path" aria-label="Chemin actuel">${crumbs}</div>
+      <button class="btn-ghost btn-sm" id="f-copy-path" title="${dcT("Copy the path", "Copier le chemin")}">${ico("copy")}</button>
+    </div>
+    ${absolute ? `<div class="subtitle" style="font-family:var(--font-mono);font-size:12px;word-break:break-all">${dcT("On the machine", "Sur la machine")}${s.remote ? ` « ${escapeHtml(s.remote.label)} »` : ""} : ${escapeHtml(absolute)}</div>` : ""}
     <div class="toolbar">
-      ${path ? '<button class="btn-ghost" id="f-up">' + ico("arrow-up") + ' Dossier parent</button>' : ""}
-      <label class="btn-ghost" style="cursor:pointer">${ico("upload")} Envoyer un fichier<input type="file" id="f-upload" class="hidden"></label>
-      <label class="btn-ghost" style="cursor:pointer">${ico("package")} Importer une archive .zip<input type="file" id="f-import" accept=".zip" class="hidden"></label>
-      <button class="btn-ghost" id="f-export">${ico("download")} Exporter ${path ? "ce dossier" : "tout le serveur"} (.zip)</button>
-      <button class="btn-ghost" id="f-explorer">${ico("folder-open")} ${t('files.openExplorer')}</button>
+      ${path ? `<button class="btn-ghost" id="f-up">${ico("arrow-up")} ${dcT("Parent folder", "Dossier parent")}</button>` : ""}
+      <button class="btn-ghost" id="f-newfile">${ico("plus")} ${dcT("New file", "Nouveau fichier")}</button>
+      <button class="btn-ghost" id="f-newdir">${ico("plus")} ${dcT("New folder", "Nouveau dossier")}</button>
+      <label class="btn-ghost" style="cursor:pointer">${ico("upload")} ${dcT("Upload files", "Envoyer des fichiers")}<input type="file" id="f-upload" class="hidden" multiple></label>
+      <label class="btn-ghost" style="cursor:pointer">${ico("package")} ${dcT("Import a .zip", "Importer une archive .zip")}<input type="file" id="f-import" accept=".zip" class="hidden"></label>
+      <button class="btn-ghost" id="f-export">${ico("download")} ${dcT("Export", "Exporter")} ${path ? dcT("this folder", "ce dossier") : dcT("the whole server", "tout le serveur")} (.zip)</button>
+      ${s.remote ? "" : `<button class="btn-ghost" id="f-explorer">${ico("folder-open")} ${t('files.openExplorer')}</button>`}
+      <button class="btn-ghost" id="f-refresh" title="${dcT("Refresh", "Actualiser")}">${ico("refresh-cw")}</button>
+    </div>
+    <div class="toolbar hidden" id="f-bulk">
+      <b id="f-bulk-count"></b>
+      <button class="btn-ghost" data-bulk="move">${ico("move-horizontal")} ${dcT("Move", "Déplacer")}</button>
+      <button class="btn-ghost" data-bulk="copy">${ico("copy")} ${dcT("Copy", "Copier")}</button>
+      <button class="btn-red" data-bulk="del">${ico("trash-2")} ${t('common.delete')}</button>
+      <button class="btn-ghost" data-bulk="none">${dcT("Clear selection", "Tout désélectionner")}</button>
     </div>
     <div class="file-browser">
       <div class="file-list" id="file-list"></div>
-      <div class="file-editor hidden" id="file-editor">
-        <div class="toolbar">
-          <b id="editor-name"></b>
-          <button class="btn-green" id="editor-save">${ico("archive")} Enregistrer</button>
-        </div>
-        <textarea id="editor-content" spellcheck="false"></textarea>
-      </div>
+      <div class="file-editor hidden" id="file-editor"></div>
     </div>
   `;
+
   const list = $("#file-list");
-  list.innerHTML = entries.map((e) => `
+  let thumbs = 0;
+  list.innerHTML = entries.map((e) => {
+    const p = joinPath(path, e.name);
+    let lead = e.is_dir ? ico("folder") : ico("file-text");
+    if (!e.is_dir && isImageName(e.name) && e.size_bytes <= 1_500_000 && thumbs++ < 60) lead = `<img class="f-thumb" loading="lazy" alt="" src="${rawUrl(s.id, p)}">`;
+    else if (!e.is_dir && isImageName(e.name)) lead = ico("image");
+    return `
     <div class="file-row" data-name="${escapeHtml(e.name)}" data-dir="${e.is_dir}">
-      <span>${e.is_dir ? "" + ico("folder") + "" : "" + ico("file-text") + ""} ${escapeHtml(e.name)}</span>
-      <span style="color:var(--overlay0)">${e.is_dir ? "" : humanSize(e.size_bytes)}</span>
-    </div>
-  `).join("") || '<div class="empty-state">Dossier vide.</div>';
+      <input type="checkbox" class="f-sel" aria-label="${dcT("Select", "Sélectionner")} ${escapeHtml(e.name)}">
+      <span class="f-main">${lead} <span class="f-name">${escapeHtml(e.name)}</span></span>
+      <span class="f-size">${e.is_dir ? "" : humanSize(e.size_bytes)}</span>
+      <span class="f-date">${fmtMtime(e.modified)}</span>
+      <span class="f-actions">
+        <button class="icon-btn" data-act="rename" title="${dcT("Rename", "Renommer")}">${ico("pencil")}</button>
+        <button class="icon-btn" data-act="move" title="${dcT("Move", "Déplacer")}">${ico("move-horizontal")}</button>
+        <button class="icon-btn" data-act="copy" title="${dcT("Copy", "Copier")}">${ico("copy")}</button>
+        <button class="icon-btn" data-act="dl" title="${e.is_dir ? dcT("Download as .zip", "Télécharger en .zip") : dcT("Download", "Télécharger")}">${ico("download")}</button>
+        <button class="icon-btn danger" data-act="del" title="${t('common.delete')}">${ico("trash-2")}</button>
+      </span>
+    </div>`;
+  }).join("") || `<div class="empty-state">${dcT("Empty folder.", "Dossier vide.")}</div>`;
 
-  $$(".file-row", list).forEach((row) => {
-    row.addEventListener("click", async () => {
-      const name = row.dataset.name;
-      const newPath = path ? `${path}/${name}` : name;
-      if (row.dataset.dir === "true") {
-        renderFiles(newPath);
-      } else {
-        openEditor(newPath);
-      }
-    });
+  const go = async (p) => { if (dirty && !await confirmDialog(dcT("Discard unsaved changes?", "Abandonner les modifications non enregistrées ?"))) return; renderFiles(p); };
+  const refresh = () => { dirty = false; renderFiles(path); };
+
+  $$(".crumb", $("#f-path")).forEach((b) => b.addEventListener("click", () => go(b.dataset.p)));
+  $("#f-copy-path").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText("/" + path); toast(dcT("Path copied.", "Chemin copié."), "success"); } catch { toast("/" + path, "info"); }
+  });
+  $("#f-up")?.addEventListener("click", () => go(parts.slice(0, -1).join("/")));
+  $("#f-refresh").addEventListener("click", refresh);
+
+  // ── sélection multiple ──
+  function updateBulk() {
+    $("#f-bulk").classList.toggle("hidden", selected.size === 0);
+    $("#f-bulk-count").textContent = dcT(`${selected.size} selected`, `${selected.size} sélectionné(s)`);
+    $$(".file-row", list).forEach((r) => { const on = selected.has(r.dataset.name); r.classList.toggle("selected", on); const c = $(".f-sel", r); if (c) c.checked = on; });
+  }
+  list.addEventListener("change", (e) => {
+    const row = e.target.closest(".file-row");
+    if (!row || !e.target.classList.contains("f-sel")) return;
+    e.target.checked ? selected.add(row.dataset.name) : selected.delete(row.dataset.name);
+    updateBulk();
   });
 
-  if (path) $("#f-up").addEventListener("click", () => renderFiles(path.split("/").slice(0, -1).join("/")));
-
-  $("#f-explorer").addEventListener("click", async () => {
-    try {
-      await api(`/servers/${s.id}/open-folder?path=${encodeURIComponent(path)}`, { method: "POST" });
-    } catch {
-      toast(t('files.explorerFailed'), "error");
+  // ── actions sur un ou plusieurs éléments ──
+  async function doMove(items, copy) {
+    const verb = copy ? dcT("Copy", "Copier") : dcT("Move", "Déplacer");
+    const title = items.length === 1 ? `${verb} « ${items[0]} » ${dcT("to…", "vers…")}` : `${verb} ${items.length} ${dcT("items to…", "éléments vers…")}`;
+    const disabled = items.filter((n) => entries.find((e) => e.name === n)?.is_dir).map((n) => joinPath(path, n));
+    const dest = await pickFolder(s.id, path, { title, confirmLabel: dcT(`${verb} here`, `${verb} ici`), disabledPaths: copy ? [] : disabled });
+    if (dest === null) return;
+    let ok = 0, failed = [];
+    for (const name of items) {
+      const from = joinPath(path, name);
+      let target = name;
+      if (dest === path) { if (!copy) continue; target = copyName(name, names); }
+      try {
+        await api(`/servers/${s.id}/files/${copy ? "copy" : "move"}`, { method: "POST", body: JSON.stringify({ from, to: joinPath(dest, target) }), quiet: true });
+        ok++;
+      } catch (err) { failed.push(`${name} : ${err.message}`); }
     }
+    if (ok) toast(copy ? dcT(`${ok} item(s) copied.`, `${ok} élément(s) copié(s).`) : dcT(`${ok} item(s) moved.`, `${ok} élément(s) déplacé(s).`), "success");
+    if (failed.length) toast(failed.join("\n"), "error");
+    refresh();
+  }
+  async function doDelete(items) {
+    const msg = items.length === 1 ? dcT(`Delete “${items[0]}” permanently?`, `Supprimer « ${items[0]} » définitivement ?`) : dcT(`Delete ${items.length} items permanently?`, `Supprimer ${items.length} éléments définitivement ?`);
+    if (!await confirmDialog(msg + "\n" + dcT("This cannot be undone.", "Cette action est irréversible."), { confirmLabel: t('common.delete') })) return;
+    let failed = [];
+    for (const name of items) {
+      try { await api(`/servers/${s.id}/files?path=${encodeURIComponent(joinPath(path, name))}`, { method: "DELETE", quiet: true }); }
+      catch (err) { failed.push(`${name} : ${err.message}`); }
+    }
+    if (failed.length) toast(failed.join("\n"), "error"); else toast(dcT("Deleted.", "Supprimé."), "success");
+    refresh();
+  }
+  async function doRename(name) {
+    const nn = await promptDialog(dcT(`New name for “${name}”`, `Nouveau nom pour « ${name} »`), name, { confirmLabel: dcT("Rename", "Renommer") });
+    if (nn === null || nn === name) return;
+    try { await api(`/servers/${s.id}/files/rename`, { method: "POST", body: JSON.stringify({ path: joinPath(path, name), new_name: nn }) }); toast(dcT("Renamed.", "Renommé."), "success"); refresh(); } catch { /* toast */ }
+  }
+
+  list.addEventListener("click", async (e) => {
+    const row = e.target.closest(".file-row");
+    if (!row || e.target.classList.contains("f-sel")) return;
+    const name = row.dataset.name, p = joinPath(path, name), isDir = row.dataset.dir === "true";
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (act === "rename") return doRename(name);
+    if (act === "move") return doMove([name], false);
+    if (act === "copy") return doMove([name], true);
+    if (act === "del") return doDelete([name]);
+    if (act === "dl") { window.location.href = isDir ? `/api/servers/${s.id}/files/export?path=${encodeURIComponent(p)}` : rawUrl(s.id, p, true); return; }
+    if (isDir) return go(p);
+    openFile(p, name, sizes[name] || 0);
+  });
+  $("#f-bulk").addEventListener("click", (e) => {
+    const k = e.target.closest("[data-bulk]")?.dataset.bulk;
+    const items = [...selected];
+    if (k === "none") { selected.clear(); updateBulk(); }
+    else if (k === "move") doMove(items, false);
+    else if (k === "copy") doMove(items, true);
+    else if (k === "del") doDelete(items);
   });
 
+  // ── barre d'outils ──
+  $("#f-newdir").addEventListener("click", async () => {
+    const n = await promptDialog(dcT("Name of the new folder", "Nom du nouveau dossier"), "", { confirmLabel: dcT("Create", "Créer") });
+    if (!n) return;
+    try { await api(`/servers/${s.id}/files/mkdir`, { method: "POST", body: JSON.stringify({ path: joinPath(path, n.trim()) }) }); refresh(); } catch { /* toast */ }
+  });
+  $("#f-newfile").addEventListener("click", async () => {
+    const n = (await promptDialog(dcT("Name of the new file (e.g. notes.txt)", "Nom du nouveau fichier (ex. notes.txt)"), "", { confirmLabel: dcT("Create", "Créer") }))?.trim();
+    if (!n) return;
+    if (names.has(n)) { toast(dcT("This name already exists.", "Ce nom existe déjà."), "error"); return; }
+    try {
+      await api(`/servers/${s.id}/files/content`, { method: "PUT", body: JSON.stringify({ path: joinPath(path, n), content: "" }) });
+      names.add(n); sizes[n] = 0;
+      toast(dcT("File created.", "Fichier créé."), "success");
+      await renderFiles(path);
+      openFile(joinPath(path, n), n, 0);
+    } catch { /* toast */ }
+  });
+  $("#f-explorer")?.addEventListener("click", async () => {
+    try { await api(`/servers/${s.id}/open-folder?path=${encodeURIComponent(path)}`, { method: "POST" }); }
+    catch { toast(t('files.explorerFailed'), "error"); }
+  });
   $("#f-upload").addEventListener("change", async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const fd = new FormData();
-    fd.append("path", path);
-    fd.append("file", file);
-    await fetch(`/api/servers/${s.id}/files/upload`, { method: "POST", body: fd });
-    toast("Fichier envoyé.", "success");
-    renderFiles(path);
+    const files = [...e.target.files];
+    if (!files.length) return;
+    let ok = 0;
+    for (const file of files) {
+      const fd = new FormData();
+      fd.append("path", path);
+      fd.append("file", file);
+      try {
+        const res = await fetch(`/api/servers/${s.id}/files/upload`, { method: "POST", body: fd });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Erreur ${res.status}`);
+        ok++;
+      } catch (err) { toast(`${file.name} : ${err.message}`, "error"); }
+    }
+    if (ok) toast(dcT(`${ok} file(s) uploaded.`, `${ok} fichier(s) envoyé(s).`), "success");
+    refresh();
   });
-
   $("#f-export").addEventListener("click", () => {
-    // Direct navigation (not fetch()) so the browser handles the download
-    // and Content-Disposition filename itself, same as any normal file
-    // download link.
+    // Navigation directe (pas fetch) : le navigateur gère le téléchargement et le nom du fichier.
     window.location.href = `/api/servers/${s.id}/files/export?path=${encodeURIComponent(path)}`;
   });
-
   $("#f-import").addEventListener("change", async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -1252,25 +1624,104 @@ async function renderFiles(path = "") {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Échec de l'import");
       toast(`${data.extracted} fichier(s) extrait(s).`, "success");
-      renderFiles(path);
+      refresh();
     } catch (err) {
       toast(err.message || "Échec de l'import.", "error");
     }
   });
 
-  async function openEditor(filePath) {
-    try {
-      const data = await api(`/servers/${s.id}/files/content?path=${encodeURIComponent(filePath)}`);
-      $("#file-editor").classList.remove("hidden");
-      $("#editor-name").textContent = filePath;
-      $("#editor-content").value = data.content;
-      $("#editor-save").onclick = async () => {
-        await api(`/servers/${s.id}/files/content`, { method: "PUT", body: JSON.stringify({ path: filePath, content: $("#editor-content").value }) });
+  // ── panneau de droite : aperçu d'image ou éditeur ──
+  const panel = $("#file-editor");
+  const closePanel = () => { dirty = false; panel.classList.add("hidden"); panel.innerHTML = ""; };
+  const bindClose = () => $("#ed-close", panel)?.addEventListener("click", async () => {
+    if (dirty && !await confirmDialog(dcT("Discard unsaved changes?", "Abandonner les modifications non enregistrées ?"))) return;
+    closePanel();
+  });
+
+  async function openFile(filePath, name, size) {
+    if (dirty && !await confirmDialog(dcT("Discard unsaved changes?", "Abandonner les modifications non enregistrées ?"))) return;
+    dirty = false;
+    panel.classList.remove("hidden");
+    if (isImageName(name)) return showImage(filePath, name, size);
+    return showText(filePath, name, size);
+  }
+
+  function showImage(filePath, name, size) {
+    panel.innerHTML = `
+      <div class="toolbar"><b class="ed-title">${escapeHtml(filePath)}</b><span class="meta" id="img-meta">${humanSize(size)}</span>
+        <a class="btn-ghost" style="text-decoration:none" href="${rawUrl(s.id, filePath, true)}">${ico("download")} ${dcT("Download", "Télécharger")}</a>
+        <button class="btn-ghost" id="ed-close">${ico("x")} ${dcT("Close", "Fermer")}</button></div>
+      <div class="img-preview"><img id="img-el" alt="${escapeHtml(name)}" src="${rawUrl(s.id, filePath)}"></div>
+      ${name === "server-icon.png" ? `<p class="meta">${dcT("This is the icon shown in Minecraft's server list.", "C'est l'icône affichée dans la liste des serveurs de Minecraft.")}</p>` : ""}`;
+    const img = $("#img-el", panel);
+    img.addEventListener("load", () => { $("#img-meta", panel).textContent = `${img.naturalWidth}×${img.naturalHeight} px · ${humanSize(size)}`; });
+    img.addEventListener("error", () => { img.replaceWith(Object.assign(document.createElement("div"), { className: "empty-state", textContent: dcT("This image cannot be displayed.", "Impossible d'afficher cette image.") })); });
+    bindClose();
+  }
+
+  async function showText(filePath, name, size) {
+    let data;
+    try { data = await api(`/servers/${s.id}/files/content?path=${encodeURIComponent(filePath)}`, { quiet: true }); }
+    catch (err) { return showUnopenable(filePath, name, size, err.message || ""); }
+    panel.innerHTML = `
+      <div class="toolbar"><b class="ed-title">${escapeHtml(filePath)}</b><span class="meta" id="ed-state">${humanSize(data.size ?? size)}</span>
+        <button class="btn-green" id="editor-save">${ico("archive")} ${t('common.save') || "Enregistrer"}</button>
+        <a class="btn-ghost" style="text-decoration:none" href="${rawUrl(s.id, filePath, true)}">${ico("download")}</a>
+        <button class="btn-ghost" id="ed-close">${ico("x")}</button></div>
+      <textarea id="editor-content" spellcheck="false"></textarea>`;
+    const ta = $("#editor-content", panel);
+    ta.value = data.content;
+    ta.addEventListener("input", () => { dirty = true; $("#ed-state", panel).textContent = dcT("● unsaved changes", "● modifications non enregistrées"); });
+    const save = async () => {
+      try {
+        await api(`/servers/${s.id}/files/content`, { method: "PUT", body: JSON.stringify({ path: filePath, content: ta.value }) });
+        dirty = false;
+        $("#ed-state", panel).textContent = humanSize(new Blob([ta.value]).size);
         toast("Fichier enregistré.", "success");
-      };
-    } catch {
-      toast("Impossible d'ouvrir ce fichier (binaire ou trop volumineux).", "error");
-    }
+      } catch { /* toast */ }
+    };
+    $("#editor-save", panel).addEventListener("click", save);
+    ta.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); } });
+    bindClose();
+  }
+
+  function showUnopenable(filePath, name, size, message) {
+    const tooBig = /trop volumineux/i.test(message);
+    panel.innerHTML = `
+      <div class="toolbar"><b class="ed-title">${escapeHtml(filePath)}</b><span class="meta">${humanSize(size)}</span>
+        <button class="btn-ghost" id="ed-close">${ico("x")} ${dcT("Close", "Fermer")}</button></div>
+      <div class="card" style="margin:0">
+        <p>${escapeHtml(message || dcT("This file cannot be opened.", "Ce fichier ne peut pas être ouvert."))}</p>
+        <div class="toolbar" style="margin:10px 0 0">
+          ${tooBig ? `<button class="btn-blue" id="ed-tail">${dcT("Show the end of the file (read-only)", "Afficher la fin du fichier (lecture seule)")}</button>` : ""}
+          ${tooBig && isAdmin() ? `<button class="btn-ghost" id="ed-limit">${dcT("Raise the limit…", "Augmenter la limite…")}</button>` : ""}
+          <a class="btn-ghost" style="text-decoration:none" href="${rawUrl(s.id, filePath, true)}">${ico("download")} ${dcT("Download", "Télécharger")}</a>
+        </div>
+      </div>`;
+    bindClose();
+    $("#ed-tail", panel)?.addEventListener("click", async () => {
+      try {
+        const d = await api(`/servers/${s.id}/files/content?path=${encodeURIComponent(filePath)}&tail=1`);
+        panel.innerHTML = `
+          <div class="toolbar"><b class="ed-title">${escapeHtml(filePath)}</b><span class="badge">${ico("eye")} ${dcT("read-only", "lecture seule")}</span>
+            <span class="meta">${d.truncated ? dcT("End of the file only", "Fin du fichier seulement") : dcT("Whole file", "Fichier entier")}</span>
+            <button class="btn-ghost" id="ed-close">${ico("x")}</button></div>
+          <textarea id="editor-content" spellcheck="false" readonly></textarea>`;
+        const ta = $("#editor-content", panel);
+        ta.value = d.content;
+        ta.scrollTop = ta.scrollHeight;
+        bindClose();
+      } catch { /* toast */ }
+    });
+    $("#ed-limit", panel)?.addEventListener("click", async () => {
+      const cfg = await api("/settings");
+      const v = await promptDialog(dcT("Maximum size of a file opened in the editor, in MB (1 to 256).", "Taille maximale d'un fichier ouvert dans l'éditeur, en Mo (1 à 256)."), String(cfg.editor_max_mb || 2), { confirmLabel: dcT("Save", "Enregistrer") });
+      const n = Math.round(Number(v));
+      if (v === null || !(n >= 1 && n <= 256)) { if (v !== null) toast(dcT("Enter a number between 1 and 256.", "Entrez un nombre entre 1 et 256."), "error"); return; }
+      await api("/settings", { method: "PUT", body: JSON.stringify({ ...cfg, editor_max_mb: n }) });
+      toast(dcT(`Limit set to ${n} MB.`, `Limite réglée à ${n} Mo.`), "success");
+      showText(filePath, name, size);
+    });
   }
 }
 
@@ -1468,31 +1919,74 @@ async function renderMarketplace() {
   const s = currentServer();
   const content = $("#content");
   const projectType = ["fabric", "quilt", "forge", "neoforge"].includes(s.loader) ? "mod" : "plugin";
+  let sources = { modrinth: true, curseforge: false };
+  try { sources = await api("/marketplace/sources", { quiet: true }); } catch { /* ancienne instance */ }
+  let source = state.mkSource === "curseforge" ? "curseforge" : "modrinth";
+  const SRC_NAME = { modrinth: "Modrinth", curseforge: "CurseForge" };
+
   content.innerHTML = `
     <h1>${t('view.marketplace')}</h1>
-    <div class="subtitle">Recherche intégrée Modrinth, filtrée pour ${s.loader} ${s.mc_version}.</div>
+    <div class="subtitle" id="mk-sub"></div>
     <div class="toolbar">
+      <div class="seg" id="mk-source" role="tablist" aria-label="Source">
+        <button role="tab" data-src="modrinth">Modrinth</button>
+        <button role="tab" data-src="curseforge">CurseForge</button>
+      </div>
       <input id="mk-query" placeholder="Rechercher un mod ou plugin…" style="flex:1;min-width:240px">
       <button class="btn-blue" id="mk-search">Rechercher</button>
     </div>
-    <div class="market-grid" id="mk-results"><div class="empty-state">Lancez une recherche pour commencer.</div></div>
+    <div id="mk-setup"></div>
+    <div class="market-grid" id="mk-results"></div>
   `;
 
+  function paintSource() {
+    state.mkSource = source;
+    $$("#mk-source button").forEach((b) => b.classList.toggle("active", b.dataset.src === source));
+    $("#mk-sub").textContent = dcT(`${SRC_NAME[source]} search, filtered for ${s.loader} ${s.mc_version}.`, `Recherche ${SRC_NAME[source]}, filtrée pour ${s.loader} ${s.mc_version}.`);
+    const setup = $("#mk-setup");
+    const needKey = source === "curseforge" && !sources.curseforge;
+    $("#mk-results").innerHTML = needKey ? "" : `<div class="empty-state">${dcT("Start a search, or press Search for the most popular.", "Lancez une recherche, ou appuyez sur Rechercher pour voir les plus populaires.")}</div>`;
+    if (!needKey) { setup.innerHTML = ""; return; }
+    setup.innerHTML = `<div class="card">
+      <h2>${dcT("Connect CurseForge", "Connecter CurseForge")}</h2>
+      <p style="color:var(--text-dim);font-size:13px;line-height:1.55">${dcT(
+        "CurseForge requires a free API key (MCManager cannot ship one for everybody). Create it at <a href=\"https://console.curseforge.com\" target=\"_blank\" rel=\"noopener\">console.curseforge.com</a>, then paste it here. It is stored encrypted on the machine running MCManager and never shown again. Some authors forbid downloads outside CurseForge: those files cannot be installed automatically.",
+        "CurseForge exige une clé API gratuite (MCManager ne peut pas en fournir une à tout le monde). Créez-la sur <a href=\"https://console.curseforge.com\" target=\"_blank\" rel=\"noopener\">console.curseforge.com</a>, puis collez-la ici. Elle est stockée chiffrée sur la machine qui fait tourner MCManager et n'est plus jamais affichée. Certains auteurs interdisent le téléchargement hors de CurseForge : ces fichiers ne peuvent pas être installés automatiquement.")}</p>
+      ${isAdmin() ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cf-key" type="password" autocomplete="off" placeholder="${dcT("CurseForge API key", "Clé API CurseForge")}" style="flex:1;min-width:240px"><button class="btn-green" id="cf-save">${t('common.save')}</button></div>`
+        : `<p class="meta">${dcT("Ask an administrator to add the key.", "Demandez à un administrateur d'ajouter la clé.")}</p>`}
+    </div>`;
+    $("#cf-save")?.addEventListener("click", async () => {
+      const key = $("#cf-key").value.trim();
+      if (!key) return;
+      try {
+        await api("/curseforge/config", { method: "PUT", body: JSON.stringify({ api_key: key }) });
+        sources.curseforge = true;
+        toast(dcT("CurseForge connected.", "CurseForge connecté."), "success");
+        paintSource();
+      } catch { /* toast */ }
+    });
+  }
+
   async function search() {
+    if (source === "curseforge" && !sources.curseforge) { paintSource(); return; }
     const q = $("#mk-query").value;
     const results = $("#mk-results");
     results.innerHTML = '<div class="empty-state">Recherche…</div>';
-    const hits = await api(`/marketplace/search?q=${encodeURIComponent(q)}&type=${projectType}&loader=${s.loader === "vanilla" ? "" : encodeURIComponent(s.loader)}&version=${encodeURIComponent(s.mc_version)}`);
+    let hits = [];
+    try {
+      hits = await api(`/marketplace/search?q=${encodeURIComponent(q)}&type=${projectType}&loader=${s.loader === "vanilla" ? "" : encodeURIComponent(s.loader)}&version=${encodeURIComponent(s.mc_version)}&source=${source}`, { quiet: true });
+    } catch (err) { results.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`; return; }
+    const safeUrl = (u) => (typeof u === "string" && /^https:\/\//.test(u) ? escapeHtml(u) : "");
     results.innerHTML = hits.length ? hits.map((h) => `
       <div class="market-card">
         <div style="display:flex;gap:8px;align-items:center">
-          ${h.icon_url ? `<img src="${h.icon_url}">` : ""}
+          ${safeUrl(h.icon_url) ? `<img src="${safeUrl(h.icon_url)}" alt="" referrerpolicy="no-referrer">` : ""}
           <div class="title">${escapeHtml(h.title)}</div>
         </div>
         <div class="desc">${escapeHtml(h.description)}</div>
-        <div class="meta" style="font-size:11px;color:var(--overlay0)">${h.downloads.toLocaleString()} téléchargements</div>
-        <button class="btn-green" data-install="${h.project_id}">+ Installer</button>
-        <button class="btn-ghost" data-track="${h.project_id}" data-label="${escapeHtml(h.title)}">${ico("plus")} Suivi auto</button>
+        <div class="meta" style="font-size:11px;color:var(--overlay0)">${h.downloads.toLocaleString()} téléchargements${safeUrl(h.page_url) ? ` · <a href="${safeUrl(h.page_url)}" target="_blank" rel="noopener">${dcT("page", "page")} ${SRC_NAME[h.source] || ""}</a>` : ""}</div>
+        <button class="btn-green" data-install="${escapeHtml(h.project_id)}">+ Installer</button>
+        ${h.source === "curseforge" ? "" : `<button class="btn-ghost" data-track="${escapeHtml(h.project_id)}" data-label="${escapeHtml(h.title)}">${ico("plus")} Suivi auto</button>`}
       </div>
     `).join("") : '<div class="empty-state">Aucun résultat.</div>';
 
@@ -1500,7 +1994,7 @@ async function renderMarketplace() {
       b.disabled = true;
       b.textContent = "Installation…";
       try {
-        await api(`/servers/${s.id}/marketplace/install`, { method: "POST", body: JSON.stringify({ project_id: b.dataset.install }) });
+        await api(`/servers/${s.id}/marketplace/install`, { method: "POST", body: JSON.stringify({ project_id: b.dataset.install, source }) });
         toast("Installé avec succès. Redémarrez le serveur pour l'activer.", "success");
         b.textContent = "Installé";
       } catch {
@@ -1521,8 +2015,10 @@ async function renderMarketplace() {
       b.disabled = true;
     }));
   }
+  $$("#mk-source button").forEach((b) => b.addEventListener("click", () => { source = b.dataset.src; paintSource(); }));
   $("#mk-search").addEventListener("click", search);
   $("#mk-query").addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
+  paintSource();
 }
 
 // ───────────────────────── schematics ─────────────────────────
@@ -1768,7 +2264,6 @@ async function renderWhitelist() {
 // Champs connus avec un contrôle adapté ; tout le reste du fichier
 // (commentaires, clés non listées ici) est préservé tel quel à l'enregistrement.
 const KNOWN_PROPERTIES = [
-  { key: "motd", label: "Message d'accueil (MOTD)", type: "text" },
   { key: "difficulty", label: "Difficulté", type: "select", options: ["peaceful", "easy", "normal", "hard"] },
   { key: "gamemode", label: "Mode de jeu", type: "select", options: ["survival", "creative", "adventure", "spectator"] },
   { key: "max-players", label: "Joueurs maximum", type: "number" },
@@ -1835,6 +2330,10 @@ async function renderProperties() {
   content.innerHTML = `
     <h1>${ico("sliders-horizontal")} ${t('view.properties')} — ${escapeHtml(s.name)}</h1>
     <div class="subtitle">Réglages les plus courants de server.properties, avec des contrôles adaptés plutôt que du texte brut. ${status.running ? "Un redémarrage est nécessaire pour appliquer les changements." : ""}</div>
+    <div class="card" style="display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+      <div><b>${dcT("Welcome message (MOTD)", "Message d'accueil (MOTD)")}</b><div class="meta">${dcT("Colors, formats, special characters and gradients, with a live preview.", "Couleurs, formats, caractères spéciaux et dégradés, avec aperçu en direct.")}</div></div>
+      <button class="btn-blue" id="props-open-motd">${ico("wand-sparkles")} ${dcT("Open the MOTD editor", "Ouvrir l'éditeur de MOTD")}</button>
+    </div>
     <div class="card">
       <div class="form-grid">
         ${KNOWN_PROPERTIES.map((p) => {
@@ -1858,6 +2357,11 @@ async function renderProperties() {
     </div>
   `;
 
+  $("#props-open-motd").addEventListener("click", () => {
+    state.view = "motd";
+    $$(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.view === "motd"));
+    render();
+  });
   $("#props-save").addEventListener("click", async () => {
     const changes = {};
     $$(".prop-field").forEach((el) => {
@@ -1878,7 +2382,177 @@ async function renderProperties() {
   });
 }
 
+// ───────────────────────── MOTD (message d'accueil) ─────────────────────────
+//
+// Éditeur visuel : on tape du texte avec des codes simples (&a vert, &l gras, &#ff8800 couleur libre) ou on clique sur
+// les boutons ; l'aperçu reproduit la liste des serveurs de Minecraft. À l'enregistrement, le texte est converti au
+// format que le jeu lit (§) et écrit en ASCII échappé dans server.properties (§...), ce qui évite tout problème
+// d'encodage. Toute la logique pure est dans motd.js (testée par scripts/test-motd.js).
+
+async function renderMotd() {
+  const s = currentServer();
+  const content = $("#content");
+  const bed = isBedrock(s);
+  const key = bed ? "server-name" : "motd";
+  let raw = "";
+  try { raw = (await api(`/servers/${s.id}/files/content?path=server.properties`, { quiet: true })).content || ""; }
+  catch {
+    content.innerHTML = `<h1>${ico("wand-sparkles")} MOTD — ${escapeHtml(s.name)}</h1><div class="empty-state">${t('view.propertiesMissing')}</div>`;
+    return;
+  }
+  const props = parseProperties(raw);
+  const stored = props[key];
+  const section = stored == null ? (bed ? "" : "A Minecraft Server") : (bed ? stored : MOTD.propsUnescape(stored));
+  const [first = "", second = ""] = section.split("\n");
+  const status = await api(`/servers/${s.id}/status`, { quiet: true }).catch(() => ({ running: false }));
+  const L = (en, fr) => dcT(en, fr);
+
+  content.innerHTML = `
+    <h1>${ico("wand-sparkles")} MOTD — ${escapeHtml(s.name)}</h1>
+    <div class="subtitle">${bed ? L("The server name shown in the Bedrock server list (one line).", "Le nom du serveur affiché dans la liste Bedrock (une seule ligne).") : L("The two lines shown under your server's name in Minecraft's server list.", "Les deux lignes affichées sous le nom de votre serveur dans la liste de Minecraft.")}${status.running ? " " + L("Restart the server to apply the change.", "Redémarrez le serveur pour appliquer le changement.") : ""}</div>
+
+    <div class="card">
+      <h2>${L("Preview", "Aperçu")}</h2>
+      <div class="mc-entry">
+        <span class="srv-icon big">${serverIconImg(s)}</span>
+        <div class="mc-entry-main">
+          <div class="mc-entry-top"><span class="mc-name">${escapeHtml(s.name)}</span><span class="mc-count">0/20</span></div>
+          <div class="mc-motd" id="mo-prev"></div>
+        </div>
+      </div>
+      <div class="meta" id="mo-width"></div>
+    </div>
+
+    <div class="card">
+      <h2>${L("Text", "Texte")}</h2>
+      <div class="form-row"><label>${bed ? L("Server name", "Nom du serveur") : L("Line 1", "Ligne 1")}</label>
+        <div class="motd-line"><input id="mo-l1" spellcheck="false" autocomplete="off" value="${escapeHtml(MOTD.sectionToAmp(first))}"><button class="btn-ghost btn-sm" data-center="mo-l1" title="${L("Center (approximate)", "Centrer (approximatif)")}">${L("Center", "Centrer")}</button></div></div>
+      ${bed ? "" : `<div class="form-row"><label>${L("Line 2", "Ligne 2")}</label>
+        <div class="motd-line"><input id="mo-l2" spellcheck="false" autocomplete="off" value="${escapeHtml(MOTD.sectionToAmp(second))}"><button class="btn-ghost btn-sm" data-center="mo-l2" title="${L("Center (approximate)", "Centrer (approximatif)")}">${L("Center", "Centrer")}</button></div></div>`}
+      <p class="meta">${L("Type codes directly (<code>&amp;a</code> green, <code>&amp;l</code> bold, <code>&amp;#ff8800</code> any color, <code>&amp;&amp;</code> a real &amp;) or use the buttons: they insert at the cursor in the line you last clicked.", "Tapez des codes directement (<code>&amp;a</code> vert, <code>&amp;l</code> gras, <code>&amp;#ff8800</code> couleur libre, <code>&amp;&amp;</code> un vrai &amp;) ou utilisez les boutons : ils s'insèrent au curseur, dans la ligne où vous avez cliqué en dernier.")}</p>
+
+      <div class="motd-group"><b>${L("Colors", "Couleurs")}</b>
+        <div class="motd-swatches">${MOTD.COLORS.map(([c, hex, fr, en]) => `<button class="motd-sw" data-ins="&${c}" style="background:${hex}" title="&${c} — ${L(en, fr)}" aria-label="${L(en, fr)}"></button>`).join("")}</div></div>
+      <div class="motd-group"><b>${L("Formats", "Formats")}</b>
+        <div class="motd-fmts">${MOTD.FORMATS.map(([c, fr, en]) => `<button class="btn-ghost btn-sm motd-fmt-${c}" data-ins="&${c}" title="&${c}">${L(en, fr)}</button>`).join("")}</div></div>
+      <div class="motd-group"><b>${L("Any color", "Couleur libre")}</b>
+        <div class="motd-fmts"><input type="color" id="mo-hex" value="#ff8800" aria-label="${L("Custom color", "Couleur personnalisée")}"><button class="btn-ghost btn-sm" id="mo-hex-ins">${L("Insert", "Insérer")}</button>
+        <span class="meta">${L("Minecraft 1.16+ clients only (older ones show the nearest color).", "Clients Minecraft 1.16+ seulement (les plus anciens affichent la couleur la plus proche).")}</span></div></div>
+
+      <details class="motd-group"><summary><b>${L("Special characters", "Caractères spéciaux")}</b></summary>
+        <div class="motd-chars">${MOTD.SPECIAL_CHARS.map((c) => `<button class="motd-ch" data-ins="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join("")}</div>
+        <p class="meta">${L("Written safely (escaped) in server.properties. A few rare symbols may not exist in a player's font.", "Écrits de façon sûre (échappés) dans server.properties. Quelques symboles rares peuvent manquer dans la police d'un joueur.")}</p></details>
+
+      <details class="motd-group" open><summary><b>${L("Gradient generator", "Générateur de dégradé")}</b></summary>
+        <div class="form-grid">
+          <div class="form-row"><label>${L("Text (empty = the active line's text)", "Texte (vide = le texte de la ligne active)")}</label><input id="mo-g-text" placeholder="Mon Serveur"></div>
+          <div class="form-row"><label>${L("Colors", "Couleurs")}</label>
+            <div class="motd-fmts"><input type="color" id="mo-g-1" value="#ff5555"><input type="color" id="mo-g-2" value="#5555ff"><label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="mo-g-3on" style="width:auto"> 3<input type="color" id="mo-g-3" value="#55ff55"></label></div></div>
+          <div class="form-row"><label>${L("Mode", "Mode")}</label><select id="mo-g-mode"><option value="hex">${L("Smooth (1.16+)", "Fondu (1.16+)")}</option><option value="legacy">${L("16 colors (all versions)", "16 couleurs (toutes versions)")}</option></select></div>
+          <div class="form-row"><label>${L("Style", "Style")}</label><div class="motd-fmts">
+            <label><input type="checkbox" id="mo-g-b" style="width:auto"> ${L("Bold", "Gras")}</label>
+            <label><input type="checkbox" id="mo-g-i" style="width:auto"> ${L("Italic", "Italique")}</label>
+            <label><input type="checkbox" id="mo-g-u" style="width:auto"> ${L("Underline", "Souligné")}</label></div></div>
+        </div>
+        <button class="btn-blue btn-sm" id="mo-g-go">${ico("wand-sparkles")} ${L("Generate", "Générer")}</button>
+        <span class="meta">${L("Inserts at the cursor, or replaces the active line when the text field is empty.", "S'insère au curseur, ou remplace la ligne active quand le champ texte est vide.")}</span></details>
+
+      <details class="motd-group"><summary><b>${L("Examples", "Exemples")}</b></summary>
+        <div class="motd-fmts">
+          <button class="btn-ghost btn-sm" data-example="0">★ ${L("Survival", "Survie")}</button>
+          <button class="btn-ghost btn-sm" data-example="1">${L("Minimal", "Minimal")}</button>
+          <button class="btn-ghost btn-sm" data-example="2">${L("Event", "Événement")}</button></div></details>
+    </div>
+
+    <div class="card">
+      <div class="toolbar" style="margin:0">
+        <button class="btn-green" id="mo-save">${ico("archive")} ${L("Save in server.properties", "Enregistrer dans server.properties")}</button>
+        <button class="btn-ghost" id="mo-reload">${ico("refresh-cw")} ${L("Reload", "Recharger")}</button>
+        <button class="btn-ghost" id="mo-copy">${ico("copy")} ${L("Copy the codes", "Copier les codes")}</button>
+      </div>
+    </div>`;
+
+  const inputs = ["mo-l1", "mo-l2"].map((id) => $("#" + id)).filter(Boolean);
+  let active = inputs[0];
+  inputs.forEach((el) => el.addEventListener("focus", () => { active = el; }));
+  const valueOf = () => (bed ? MOTD.ampToSection(inputs[0].value) : [inputs[0].value, inputs[1].value].map((v) => MOTD.ampToSection(v)).join("\n").replace(/\n$/, ""));
+
+  const prev = $("#mo-prev");
+  function update() {
+    prev.innerHTML = MOTD.toHtml(valueOf()) || '<span class="mc-seg">&nbsp;</span>';
+    const widths = inputs.map((el) => MOTD.lineWidth(MOTD.ampToSection(el.value)));
+    $("#mo-width").textContent = widths.map((w, i) => `${bed ? "" : L("Line", "Ligne") + " " + (i + 1) + " : "}${w}px`).join("   ·   ") + "  " + L("(the list shows about 270 px per line; beyond that the text is cut)", "(la liste affiche environ 270 px par ligne ; au-delà, le texte est coupé)");
+    $("#mo-width").classList.toggle("warn", widths.some((w) => w > 290));
+  }
+  inputs.forEach((el) => el.addEventListener("input", update));
+
+  function insert(text, replaceAll = false) {
+    const el = active;
+    if (replaceAll) el.value = text;
+    else {
+      const a = el.selectionStart ?? el.value.length, b = el.selectionEnd ?? a;
+      el.value = el.value.slice(0, a) + text + el.value.slice(b);
+      const pos = a + text.length;
+      el.setSelectionRange(pos, pos);
+    }
+    el.focus();
+    update();
+  }
+  content.addEventListener("mousedown", (e) => { if (e.target.closest("[data-ins],[data-center],#mo-hex-ins,#mo-g-go")) e.preventDefault(); }); // garde le curseur dans la ligne
+  content.addEventListener("click", (e) => {
+    const ins = e.target.closest("[data-ins]");
+    if (ins) { insert(ins.dataset.ins); return; }
+    const c = e.target.closest("[data-center]");
+    if (c) { const el = $("#" + c.dataset.center); el.value = MOTD.sectionToAmp(MOTD.centerLine(MOTD.ampToSection(el.value))); update(); return; }
+    const ex = e.target.closest("[data-example]");
+    if (ex) {
+      const E = [["&6&l★ &e&lMon Serveur &6&l★", "&7Survie · Entre amis · Bonne ambiance"], ["&f&lMon Serveur", "&7Bienvenue !"], [MOTD.gradient("ÉVÉNEMENT EN COURS", ["#ff5555", "#ffaa00", "#ffff55"], { mode: "hex", bold: true }), "&bRejoignez-nous &7» &fplay.exemple.fr"]][+ex.dataset.example];
+      inputs[0].value = E[0];
+      if (inputs[1]) inputs[1].value = E[1];
+      update();
+    }
+  });
+  $("#mo-hex-ins").addEventListener("click", () => insert("&" + $("#mo-hex").value.toLowerCase()));
+  $("#mo-g-go").addEventListener("click", () => {
+    const stops = [$("#mo-g-1").value, $("#mo-g-2").value];
+    if ($("#mo-g-3on").checked) stops.push($("#mo-g-3").value);
+    const typed = $("#mo-g-text").value;
+    const text = typed || MOTD.plain(MOTD.ampToSection(active.value));
+    if (!text) { toast(L("Type some text first.", "Tapez d'abord un texte."), "error"); return; }
+    const out = MOTD.gradient(text, stops, { mode: $("#mo-g-mode").value, bold: $("#mo-g-b").checked, italic: $("#mo-g-i").checked, underline: $("#mo-g-u").checked });
+    insert(out, !typed);
+  });
+
+  $("#mo-reload").addEventListener("click", renderMotd);
+  $("#mo-copy").addEventListener("click", async () => {
+    const codes = inputs.map((el) => el.value).join("\n").replace(/\n$/, "");
+    try { await navigator.clipboard.writeText(codes); toast(L("Codes copied.", "Codes copiés."), "success"); } catch { toast(codes, "info"); }
+  });
+  $("#mo-save").addEventListener("click", async () => {
+    const value = valueOf();
+    if (bed && value.includes(";")) { toast(L("A Bedrock server name cannot contain “;”.", "Un nom de serveur Bedrock ne peut pas contenir « ; »."), "error"); return; }
+    const encoded = bed ? value : MOTD.propsEscape(value);
+    try {
+      await api(`/servers/${s.id}/files/content`, { method: "PUT", body: JSON.stringify({ path: "server.properties", content: applyPropertiesChanges(raw, { [key]: encoded }) }) });
+      toast(L("MOTD saved.", "MOTD enregistré.") + (status.running ? " " + L("Restart the server to apply it.", "Redémarrez le serveur pour l'appliquer.") : ""), "success");
+      raw = applyPropertiesChanges(raw, { [key]: encoded });
+    } catch { /* toast */ }
+  });
+
+  update();
+  // « §k » : le texte obfusqué change en permanence dans le jeu ; l'aperçu fait de même tant qu'il est affiché.
+  const glyphs = "!#$%&?@ABCDEFGHJKLMNPQRSTUVWXYZ0123456789";
+  const timer = setInterval(() => {
+    if (!document.body.contains(prev)) { clearInterval(timer); return; }
+    $$(".mc-seg.k[data-t]", prev).forEach((el) => { el.textContent = [...el.dataset.t].map((ch) => (ch === " " ? " " : glyphs[Math.floor(Math.random() * glyphs.length)])).join(""); });
+  }, 90);
+}
+
 // ───────────────────────── network (playit.gg) ─────────────────────────
+
+// Retire les séquences d'échappement ANSI : la console web affiche du texte, pas un terminal.
+const stripAnsi = (str) => String(str).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)?/g, "").replace(/\x1b./g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+const isPlayitUrl = (u) => typeof u === "string" && /^https:\/\/playit\.gg\//.test(u);
 
 async function renderNetwork() {
   const content = $("#content");
@@ -1888,7 +2562,7 @@ async function renderNetwork() {
     <div class="subtitle">Exposez votre serveur sur Internet sans configurer votre routeur (pas d'ouverture de ports nécessaire).</div>
     <div class="card">
       <h2>Statut de l'agent</h2>
-      <p>${status.running ? '<span class="badge badge-green">En cours d’exécution</span>' : '<span class="badge badge-red">Arrêté</span>'}</p>
+      <p id="pl-badge"></p>
       <p style="color:var(--subtext1);font-size:12px">${status.path ? "Binaire : " + escapeHtml(status.path) : "playit-agent n'est pas encore installé."}</p>
       <div class="toolbar">
         <button class="btn-blue" id="pl-download">${ico("arrow-down")} Installer / mettre à jour l'agent (téléchargé par MCManager)</button>
@@ -1896,24 +2570,56 @@ async function renderNetwork() {
         <button class="btn-green" id="pl-start" ${status.running ? "disabled" : ""}>${ico("play")} Démarrer</button>
         <button class="btn-red" id="pl-stop" ${status.running ? "" : "disabled"}>${ico("square")} Arrêter</button>
       </div>
-      <div class="console" id="pl-console" style="height:220px;margin-top:10px"></div>
+      <div id="pl-info"></div>
+      <h3 style="margin:14px 0 6px;font-size:.9rem">${dcT("Agent output", "Sortie de l'agent")}</h3>
+      <div class="console plain" id="pl-console" style="height:220px"></div>
     </div>
     <div class="card doc-block">
       <h3>Mini-tuto : connecter votre serveur avec playit.gg</h3>
       <ol>
         <li>Cliquez sur <b>Installer / mettre à jour l'agent</b> (télécharge le binaire officiel depuis GitHub).</li>
-        <li>Cliquez sur <b>Démarrer</b> — la console ci-dessus affichera un lien du type <code>https://playit.gg/claim/XXXXX</code>.</li>
+        <li>Cliquez sur <b>Démarrer</b> — un bouton <b>Réclamer l'agent</b> apparaît ci-dessus (lien du type <code>https://playit.gg/claim/XXXXX</code>).</li>
         <li>Ouvrez ce lien dans votre navigateur et connectez-vous (ou créez un compte gratuit) pour "réclamer" l'agent.</li>
         <li>Sur le site playit.gg, créez un tunnel de type <b>Minecraft Java</b> pointant vers le port local de votre serveur (visible dans l'onglet Serveurs).</li>
-        <li>playit.gg vous donne une adresse publique (ex: <code>votre-nom.playit.gg</code>) à partager à vos amis.</li>
+        <li>playit.gg vous donne une adresse publique (ex: <code>votre-nom.playit.gg</code>) : elle s'affiche ci-dessus, prête à copier, à partager à vos amis.</li>
       </ol>
       <p>Astuce : gardez l'agent démarré tant que vous voulez que le serveur reste joignable depuis l'extérieur.</p>
     </div>
   `;
 
+  function paintStatus(st) {
+    $("#pl-badge").innerHTML = st.running ? '<span class="badge badge-green">En cours d’exécution</span>' : '<span class="badge badge-red">Arrêté</span>';
+    const parts = [];
+    if (st.running && isPlayitUrl(st.claim_url) && !(st.addresses || []).length) {
+      parts.push(`<div class="playit-claim"><div><b>${dcT("One step left: claim the agent", "Dernière étape : réclamer l'agent")}</b><div class="meta">${dcT("Open the link, sign in to playit.gg, then create a Minecraft Java tunnel.", "Ouvrez le lien, connectez-vous à playit.gg, puis créez un tunnel Minecraft Java.")}</div></div>
+        <a class="btn-blue" style="text-decoration:none" href="${escapeHtml(st.claim_url)}" target="_blank" rel="noopener">${ico("external-link")} ${dcT("Claim the agent", "Réclamer l'agent")}</a></div>`);
+    }
+    if ((st.addresses || []).length) {
+      parts.push(`<div class="playit-addrs"><b>${dcT("Public address", "Adresse publique")}</b>${st.addresses.map((a) => `<div class="playit-addr"><code>${escapeHtml(a)}</code><button class="btn-ghost btn-sm" data-copy="${escapeHtml(a)}">${ico("copy")} ${dcT("Copy", "Copier")}</button></div>`).join("")}</div>`);
+    }
+    $("#pl-info").innerHTML = parts.join("");
+    $$("#pl-info [data-copy]").forEach((b) => b.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(b.dataset.copy); toast(dcT("Address copied.", "Adresse copiée."), "success"); } catch { toast(b.dataset.copy, "info"); }
+    }));
+  }
+  paintStatus(status);
+
+  // Une seule connexion ouverte à la fois, fermée quand on quitte l'onglet.
+  try { window.__playitWs?.close(); } catch {}
   const pw = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/playit/ws`);
+  window.__playitWs = pw;
   const out = $("#pl-console");
-  pw.onmessage = (ev) => { out.textContent += ev.data + "\n"; out.scrollTop = out.scrollHeight; };
+  pw.onmessage = (ev) => {
+    const line = stripAnsi(ev.data);
+    if (!line.trim()) return;
+    const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 30;
+    out.textContent += line + "\n";
+    if (atBottom) out.scrollTop = out.scrollHeight;
+  };
+  const poll = setInterval(async () => {
+    if (state.view !== "network" || !document.body.contains(out)) { clearInterval(poll); try { pw.close(); } catch {} return; }
+    try { paintStatus(await api("/playit/status", { quiet: true })); } catch { /* connexion perdue : on réessaie */ }
+  }, 2500);
 
   $("#pl-download").addEventListener("click", async () => {
     toast("Téléchargement de playit-agent…", "success");
@@ -3220,7 +3926,7 @@ async function renderSettings(keepDetect = false) {
           </select>
         </div>
       </div>
-      <p style="color:var(--overlay0);font-size:12px">S'applique immédiatement, à toutes les consoles (jeu et playit.gg). Enregistré sur cet appareil uniquement.</p>
+      <p style="color:var(--overlay0);font-size:12px">S'applique immédiatement, à toutes les consoles (jeu et playit.gg). Enregistré sur le serveur MCManager : vous retrouvez les mêmes réglages sur tous vos ordinateurs.</p>
     </div>
     <div class="card">
       <h2>${ico("bell")} Notifications (ntfy)</h2>
@@ -3252,6 +3958,7 @@ async function renderSettings(keepDetect = false) {
           <div style="display:flex;gap:8px"><input id="st-java" style="flex:1" value="${escapeHtml(cfg.java_path)}"><button class="btn-ghost" id="st-java-detect" type="button">${ico("search")} Détecter</button></div>
           <div id="st-java-found" style="font-size:12px;margin-top:4px"></div></div>
         <div class="form-row"><label>Dépôt GitHub pour les mises à jour (owner/repo)</label><input id="st-repo" value="${escapeHtml(cfg.update_repo)}"></div>
+        <div class="form-row"><label>${dcT("Largest file the Files editor opens (MB, 1–256)", "Taille maximale d'un fichier ouvert dans l'éditeur de fichiers (Mo, 1–256)")}</label><input id="st-editor-mb" type="number" min="1" max="256" value="${cfg.editor_max_mb || 2}"></div>
         <div class="form-row"><label style="display:flex;align-items:center;gap:8px;margin-top:20px"><input type="checkbox" id="st-resume" style="width:auto" ${cfg.resume_servers !== false ? "checked" : ""}> ${dcT("Restart servers that were running when MCManager stopped (update, restart, power cut)", "Relancer les serveurs qui tournaient quand MCManager s'est arrêté (mise à jour, redémarrage, coupure)")}</label>
         <button class="btn-ghost btn-sm" id="st-restart" type="button" style="margin-top:8px">${ico("rotate-ccw")} ${dcT("Restart MCManager now", "Redémarrer MCManager maintenant")}</button></div>
         <div class="form-row"><label style="display:flex;align-items:center;gap:8px;margin-top:20px"><input type="checkbox" id="st-autocheck" style="width:auto" ${cfg.check_updates_on_start ? "checked" : ""}> Vérifier les mises à jour au démarrage</label></div>
@@ -3431,6 +4138,7 @@ async function renderSettings(keepDetect = false) {
       update_repo: $("#st-repo").value,
       check_updates_on_start: $("#st-autocheck").checked,
       resume_servers: $("#st-resume").checked,
+      editor_max_mb: Math.min(256, Math.max(1, Math.round(Number($("#st-editor-mb").value) || 2))),
     };
     await api("/settings", { method: "PUT", body: JSON.stringify(newCfg) });
     toast("Paramètres enregistrés.", "success");
@@ -3489,8 +4197,9 @@ async function checkUpdateBanner() {
 
 applyConsoleAppearance();
 setupNav();
-authBoot().then((ok) => {
+authBoot().then(async (ok) => {
   if (!ok) return; // login screen is showing; a successful login reloads the page
+  await loadSharedConfig(); // thème, console, langue : ceux du serveur, identiques sur tous les ordinateurs
   refreshServerList().then(render);
   checkUpdateBanner();
   setInterval(() => { if (state.view === "dashboard") renderDashboard(); }, 10000);

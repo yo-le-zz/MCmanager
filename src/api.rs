@@ -41,6 +41,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/servers/:id/console/clear", post(clear_console))
         .route("/api/servers/:id/files", get(list_files).delete(delete_file))
         .route("/api/servers/:id/files/content", get(read_file).put(write_file))
+        .route("/api/servers/:id/files/raw", get(raw_file))
+        .route("/api/servers/:id/files/mkdir", post(mkdir_file))
+        .route("/api/servers/:id/files/move", post(move_file))
+        .route("/api/servers/:id/files/rename", post(rename_file))
+        .route("/api/servers/:id/files/copy", post(copy_file))
+        .route("/api/servers/:id/icon", get(get_icon).post(set_icon).delete(delete_icon))
+        .route("/api/servers/:id/icon/fetch", post(fetch_icon))
+        .route("/api/ui-config", get(get_ui_config).put(put_ui_config))
+        .route("/api/curseforge/config", get(get_curseforge_config).put(put_curseforge_config))
+        .route("/api/marketplace/sources", get(marketplace_sources))
         .route("/api/servers/:id/files/upload", post(upload_file))
         .route("/api/servers/:id/files/export", get(export_files))
         .route("/api/servers/:id/files/import", post(import_files))
@@ -330,6 +340,16 @@ async fn create_server(State(state): State<AppState>, Json(req): Json<CreateServ
 
 /// Best-effort scan for a launchable server jar in an existing folder, used
 /// by the "import an existing server" flow when the user doesn't specify one.
+/// Comme `detect_jar`, mais pour Forge / NeoForge modernes le vrai point d'entrée est `run.sh` / `run.bat`
+/// (écrit par l'installeur), pas un .jar.
+async fn detect_java_launch(folder: &Path, loader: Loader) -> Option<String> {
+    if matches!(loader, Loader::Forge | Loader::Neoforge) && downloader::has_run_script(folder) {
+        let preferred = downloader::default_run_script_name();
+        return Some(if folder.join(preferred).is_file() { preferred } else if folder.join("run.sh").is_file() { "run.sh" } else { "run.bat" }.to_string());
+    }
+    detect_jar(folder).await
+}
+
 async fn detect_jar(folder: &Path) -> Option<String> {
     let mut rd = tokio::fs::read_dir(folder).await.ok()?;
     let mut best: Option<String> = None;
@@ -378,7 +398,7 @@ async fn import_server(State(state): State<AppState>, Json(req): Json<ImportServ
         None if req.loader.is_bedrock() => bedrock_dl::detect_launch_file(&folder, req.loader).ok_or_else(|| {
             anyhow::anyhow!("aucun fichier de lancement Bedrock trouve dans ce dossier (bedrock_server, PocketMine-MP.phar ou nukkit.jar selon le type choisi)")
         })?,
-        None => detect_jar(&folder).await.ok_or_else(|| {
+        None => detect_java_launch(&folder, req.loader).await.ok_or_else(|| {
             anyhow::anyhow!("aucun .jar de serveur trouve dans ce dossier - precisez le nom du fichier manuellement")
         })?,
     };
@@ -465,7 +485,7 @@ async fn import_server_zip(State(state): State<AppState>, mut multipart: Multipa
     // Archives zippées « à la main » : tout est souvent dans UN dossier racine.
     // Si aucun .jar n'est à la racine mais qu'un seul sous-dossier existe, on le remonte d'un niveau.
     let launch = |f: PathBuf| async move {
-        if loader.is_bedrock() { bedrock_dl::detect_launch_file(&f, loader) } else { detect_jar(&f).await }
+        if loader.is_bedrock() { bedrock_dl::detect_launch_file(&f, loader) } else { detect_java_launch(&f, loader).await }
     };
     if launch(folder.clone()).await.is_none() {
         let mut subdirs = Vec::new();
@@ -1069,11 +1089,25 @@ async fn delete_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Qu
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn read_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Query(q): Query<PathQuery>) -> AppResult<Json<serde_json::Value>> {
+#[derive(Deserialize)]
+struct ReadFileQuery {
+    path: Option<String>,
+    /// `1` : seulement la fin du fichier, en lecture seule (journaux trop gros pour l'éditeur).
+    tail: Option<u8>,
+}
+
+async fn read_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Query(q): Query<ReadFileQuery>) -> AppResult<Json<serde_json::Value>> {
     let root = server_folder(&state, id).await?;
     let path = q.path.ok_or_else(|| anyhow::anyhow!("parametre path manquant"))?;
-    let content = files::read_text_file(&root, &path)?;
-    Ok(Json(json!({ "content": content })))
+    let max = state.config.read().await.editor_max_bytes();
+    if q.tail == Some(1) {
+        let (content, truncated) = tokio::task::spawn_blocking(move || files::read_text_tail(&root, &path, max.min(8 * 1024 * 1024))).await
+            .map_err(|e| anyhow::anyhow!("erreur interne: {e}"))??;
+        return Ok(Json(json!({ "content": content, "truncated": truncated, "read_only": true })));
+    }
+    let size = files::safe_join(&root, &path).ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+    let content = files::read_text_file_max(&root, &path, max)?;
+    Ok(Json(json!({ "content": content, "size": size, "max_bytes": max })))
 }
 
 #[derive(Deserialize)]
@@ -1086,6 +1120,148 @@ async fn write_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Jso
     let root = server_folder(&state, id).await?;
     files::write_text_file(&root, &body.path, &body.content)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Sert un fichier du serveur tel quel : affichage (images) ou téléchargement (`download=1`, ou tout fichier
+/// qui n'est pas une image). Le contenu est servi avec `nosniff` et un bac à sable : même un SVG piégé ne peut
+/// rien exécuter dans la page.
+#[derive(Deserialize)]
+struct RawQuery {
+    path: String,
+    download: Option<u8>,
+}
+
+const MAX_RAW_BYTES: u64 = 64 * 1024 * 1024;
+
+async fn raw_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Query(q): Query<RawQuery>) -> AppResult<impl IntoResponse> {
+    let root = server_folder(&state, id).await?;
+    let path = files::safe_join(&root, &q.path)?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| anyhow::anyhow!("fichier introuvable"))?;
+    if !meta.is_file() {
+        return Err(AppError(anyhow::anyhow!("ce n'est pas un fichier")));
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "fichier".into());
+    let (mime, inline) = files::mime_for(&name);
+    let as_attachment = q.download == Some(1) || !inline;
+    if !as_attachment && meta.len() > MAX_RAW_BYTES {
+        return Err(AppError(anyhow::anyhow!("image trop volumineuse pour l'apercu (maximum {} Mo) : telechargez-la", MAX_RAW_BYTES / 1_048_576)));
+    }
+    let file = tokio::fs::File::open(&path).await?;
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let safe_name: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
+    let disposition = if as_attachment { format!("attachment; filename=\"{safe_name}\"") } else { "inline".to_string() };
+    let headers = [
+        (header::CONTENT_TYPE, mime.to_string()),
+        (header::CONTENT_DISPOSITION, disposition),
+        (header::CONTENT_LENGTH, meta.len().to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:".to_string()),
+        (header::CACHE_CONTROL, "no-cache".to_string()),
+    ];
+    Ok((headers, body))
+}
+
+#[derive(Deserialize)]
+struct MkdirBody {
+    path: String,
+}
+
+async fn mkdir_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<MkdirBody>) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    if let Some(name) = body.path.trim_end_matches('/').rsplit('/').next() {
+        files::valid_entry_name(name)?;
+    }
+    files::make_dir(&root, &body.path)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MoveBody {
+    from: String,
+    to: String,
+}
+
+async fn move_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<MoveBody>) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    files::move_path(&root, &body.from, &body.to)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn copy_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<MoveBody>) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    tokio::task::spawn_blocking(move || files::copy_path(&root, &body.from, &body.to)).await
+        .map_err(|e| anyhow::anyhow!("erreur interne: {e}"))??;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    path: String,
+    new_name: String,
+}
+
+async fn rename_file(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<RenameBody>) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    let to = files::rename_path(&root, &body.path, &body.new_name)?;
+    Ok(Json(json!({ "ok": true, "path": to })))
+}
+
+// ───────────────────────── icône du serveur ─────────────────────────
+
+async fn get_icon(State(state): State<AppState>, AxPath(id): AxPath<Uuid>) -> AppResult<axum::response::Response> {
+    let root = server_folder(&state, id).await?;
+    match crate::servericon::read(&root) {
+        Some(bytes) => Ok((
+            [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            bytes,
+        ).into_response()),
+        None => Ok(axum::http::StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
+/// Reçoit l'icône déjà redimensionnée en PNG 64x64 par le navigateur (corps = le PNG brut).
+async fn set_icon(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, body: axum::body::Bytes) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    crate::servericon::save(&root, &body)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_icon(State(state): State<AppState>, AxPath(id): AxPath<Uuid>) -> AppResult<Json<serde_json::Value>> {
+    let root = server_folder(&state, id).await?;
+    let removed = crate::servericon::remove(&root)?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(Deserialize)]
+struct FetchIconBody {
+    /// `hôte` ou `hôte:port` d'un serveur Minecraft Java dont on veut reprendre l'icône. Vide = ce serveur-ci.
+    address: Option<String>,
+}
+
+async fn fetch_icon(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<FetchIconBody>) -> AppResult<Json<serde_json::Value>> {
+    let entry = {
+        let servers = state.servers.read().await;
+        servers.get(&id).cloned().ok_or_else(|| anyhow::anyhow!("serveur introuvable"))?
+    };
+    let (host, port) = match body.address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => crate::servericon::parse_address(a)?,
+        None => ("127.0.0.1".to_string(), entry.port),
+    };
+    let status = stats::status_json(&host, port, 4000).await?;
+    let png = crate::servericon::decode_favicon(&status)?;
+    crate::servericon::save(&PathBuf::from(&entry.folder), &png)?;
+    Ok(Json(json!({ "ok": true, "from": format!("{host}:{port}") })))
+}
+
+// ───────────────────────── configuration de l'interface (côté serveur) ─────────────────────────
+
+async fn get_ui_config(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::Value::Object(crate::uiconfig::load(&state.data_dir).await))
+}
+
+async fn put_ui_config(State(state): State<AppState>, Json(patch): Json<serde_json::Map<String, serde_json::Value>>) -> AppResult<Json<serde_json::Value>> {
+    let merged = crate::uiconfig::merge_and_save(&state.data_dir, patch).await?;
+    Ok(Json(serde_json::Value::Object(merged)))
 }
 
 /// Opens a folder inside the server's own directory in the host OS's native
@@ -1238,7 +1414,7 @@ async fn list_schematics(State(state): State<AppState>, AxPath(id): AxPath<Uuid>
     if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
         while let Ok(Some(e)) = rd.next_entry().await {
             if let Ok(meta) = e.metadata().await {
-                out.push(files::FileEntry { name: e.file_name().to_string_lossy().to_string(), is_dir: meta.is_dir(), size_bytes: meta.len() });
+                out.push(files::FileEntry { name: e.file_name().to_string_lossy().to_string(), is_dir: meta.is_dir(), size_bytes: meta.len(), modified: None });
             }
         }
     }
@@ -1387,22 +1563,58 @@ struct SearchQuery {
     project_type: Option<String>,
     loader: Option<String>,
     version: Option<String>,
+    /// `modrinth` (défaut) ou `curseforge`.
+    source: Option<String>,
+}
+
+fn is_curseforge(source: &Option<String>) -> bool {
+    source.as_deref().map(|s| s.eq_ignore_ascii_case("curseforge")).unwrap_or(false)
+}
+
+async fn curseforge_key(state: &AppState) -> AppResult<String> {
+    crate::curseforge::load_key(&state.data_dir).await.ok_or_else(|| AppError(anyhow::anyhow!(
+        "CurseForge demande une cle API gratuite : creez-la sur https://console.curseforge.com puis collez-la dans le Marketplace (sources)"
+    )))
+}
+
+async fn marketplace_sources(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "modrinth": true, "curseforge": crate::curseforge::load_key(&state.data_dir).await.is_some() }))
+}
+
+async fn get_curseforge_config(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "configured": crate::curseforge::load_key(&state.data_dir).await.is_some(), "from_env": std::env::var("CURSEFORGE_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) }))
+}
+
+#[derive(Deserialize)]
+struct CurseforgeConfigBody {
+    /// Vide ou absent = supprimer la clé.
+    api_key: Option<String>,
+}
+
+async fn put_curseforge_config(State(state): State<AppState>, Json(body): Json<CurseforgeConfigBody>) -> AppResult<Json<serde_json::Value>> {
+    crate::curseforge::save_key(&state.data_dir, body.api_key.as_deref()).await?;
+    Ok(Json(json!({ "ok": true, "configured": crate::curseforge::load_key(&state.data_dir).await.is_some() })))
 }
 
 async fn marketplace_search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> AppResult<Json<Vec<modrinth::SearchHit>>> {
-    let hits = modrinth::search(
-        &state.http,
-        q.q.as_deref().unwrap_or(""),
-        q.project_type.as_deref().unwrap_or("mod"),
-        q.loader.as_deref(),
-        q.version.as_deref(),
-        30,
-    ).await?;
+    let project_type = q.project_type.as_deref().unwrap_or("mod");
+    let loader = q.loader.as_deref().filter(|l| !l.is_empty());
+    let hits = if is_curseforge(&q.source) {
+        let key = curseforge_key(&state).await?;
+        crate::curseforge::search(&state.http, &key, q.q.as_deref().unwrap_or(""), project_type == "plugin", loader, q.version.as_deref(), 30).await?
+    } else {
+        modrinth::search(&state.http, q.q.as_deref().unwrap_or(""), project_type, loader, q.version.as_deref().filter(|v| !v.is_empty()), 30).await?
+    };
     Ok(Json(hits))
 }
 
 async fn marketplace_versions(State(state): State<AppState>, AxPath(id): AxPath<String>, Query(q): Query<SearchQuery>) -> AppResult<Json<Vec<modrinth::ProjectVersion>>> {
-    let versions = modrinth::project_versions(&state.http, &id, q.loader.as_deref(), q.version.as_deref()).await?;
+    let versions = if is_curseforge(&q.source) {
+        let key = curseforge_key(&state).await?;
+        crate::curseforge::project_files(&state.http, &key, &id, q.project_type.as_deref() == Some("plugin"), q.loader.as_deref().filter(|l| !l.is_empty()), q.version.as_deref()).await?
+    } else {
+        modrinth::project_versions(&state.http, &id, q.loader.as_deref(), q.version.as_deref()).await?
+    };
     Ok(Json(versions))
 }
 
@@ -1410,6 +1622,8 @@ async fn marketplace_versions(State(state): State<AppState>, AxPath(id): AxPath<
 struct InstallBody {
     project_id: String,
     version_id: Option<String>,
+    /// `modrinth` (défaut) ou `curseforge`.
+    source: Option<String>,
 }
 
 async fn marketplace_install(State(state): State<AppState>, AxPath(id): AxPath<Uuid>, Json(body): Json<InstallBody>) -> AppResult<Json<serde_json::Value>> {
@@ -1417,15 +1631,34 @@ async fn marketplace_install(State(state): State<AppState>, AxPath(id): AxPath<U
         let servers = state.servers.read().await;
         servers.get(&id).cloned().ok_or_else(|| anyhow::anyhow!("serveur introuvable"))?
     };
+    let dest = PathBuf::from(&entry.folder).join(entry.loader.addon_dir());
+
+    if is_curseforge(&body.source) {
+        let key = curseforge_key(&state).await?;
+        let loader = entry.loader.modrinth_loader();
+        let plugins = !entry.loader.is_modded();
+        let mut files = crate::curseforge::project_files(&state.http, &key, &body.project_id, plugins, Some(loader), Some(&entry.mc_version)).await?;
+        let version = match &body.version_id {
+            Some(vid) => files.into_iter().find(|v| &v.id == vid).ok_or_else(|| anyhow::anyhow!("version introuvable"))?,
+            None => {
+                if files.is_empty() {
+                    return Err(AppError(anyhow::anyhow!("aucun fichier CurseForge compatible avec {} {}", loader, entry.mc_version)));
+                }
+                files.remove(0)
+            }
+        };
+        let filename = crate::curseforge::download_file(&state.http, &key, &body.project_id, &version, &dest).await?;
+        return Ok(Json(json!({ "ok": true, "file": filename, "version": version.version_number, "source": "curseforge" })));
+    }
+
     let version = match body.version_id {
         Some(vid) => modrinth::project_versions(&state.http, &body.project_id, None, None).await?
             .into_iter().find(|v| v.id == vid).ok_or_else(|| anyhow::anyhow!("version introuvable"))?,
         None => modrinth::latest_matching_version(&state.http, &body.project_id, entry.loader.modrinth_loader(), &entry.mc_version).await?
             .ok_or_else(|| anyhow::anyhow!("aucune version compatible trouvee pour ce serveur"))?,
     };
-    let dest = PathBuf::from(&entry.folder).join(entry.loader.addon_dir());
     let filename = modrinth::download_version_file(&state.http, &version, &dest).await?;
-    Ok(Json(json!({ "ok": true, "file": filename, "version": version.version_number })))
+    Ok(Json(json!({ "ok": true, "file": filename, "version": version.version_number, "source": "modrinth" })))
 }
 
 async fn install_preset(State(state): State<AppState>, AxPath((id, key)): AxPath<(Uuid, String)>) -> AppResult<Json<serde_json::Value>> {
@@ -2302,7 +2535,8 @@ async fn playit_stop(State(state): State<AppState>) -> AppResult<Json<serde_json
 
 async fn playit_status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (running, path) = playit::status(&state).await;
-    Json(json!({ "running": running, "path": path }))
+    let info = playit::info(&state).await;
+    Json(json!({ "running": running, "path": path, "claim_url": info.claim_url, "addresses": info.addresses }))
 }
 
 async fn playit_use_local(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {

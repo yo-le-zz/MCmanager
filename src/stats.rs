@@ -89,6 +89,39 @@ async fn try_ping(port: u16, timeout_ms: u64) -> Result<(Option<u32>, Option<u32
     }
 }
 
+/// Réponse JSON complète d'un « Server List Ping » (Java) sur un hôte quelconque : description, joueurs, version et
+/// `favicon` (image PNG 64x64 en data-URI). Sert à récupérer l'icône d'un serveur, le sien ou un autre.
+pub async fn status_json(host: &str, port: u16, timeout_ms: u64) -> Result<Value> {
+    let fut = async {
+        let mut stream = TcpStream::connect((host, port)).await?;
+        let mut handshake = Vec::new();
+        write_varint(&mut handshake, 0x00);
+        write_varint(&mut handshake, 763);
+        write_string(&mut handshake, host);
+        handshake.extend_from_slice(&port.to_be_bytes());
+        write_varint(&mut handshake, 1);
+        let mut packet = Vec::new();
+        write_varint(&mut packet, handshake.len() as i32);
+        packet.extend_from_slice(&handshake);
+        stream.write_all(&packet).await?;
+        stream.write_all(&[0x01, 0x00]).await?;
+        let _len = read_varint(&mut stream).await?;
+        let _packet_id = read_varint(&mut stream).await?;
+        let str_len = read_varint(&mut stream).await?;
+        // Une icône pèse quelques dizaines de Ko : au-delà d'un Mo, la réponse n'est pas celle d'un serveur Minecraft.
+        if !(0..=1_048_576).contains(&str_len) {
+            anyhow::bail!("reponse inattendue (ce n'est probablement pas un serveur Minecraft Java)");
+        }
+        let mut buf = vec![0u8; str_len as usize];
+        stream.read_exact(&mut buf).await?;
+        anyhow::Ok(serde_json::from_slice::<Value>(&buf)?)
+    };
+    match timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(r) => r,
+        Err(_) => anyhow::bail!("le serveur ne repond pas (delai depasse)"),
+    }
+}
+
 fn write_varint(buf: &mut Vec<u8>, mut value: i32) {
     loop {
         let mut byte = (value & 0x7F) as u8;
